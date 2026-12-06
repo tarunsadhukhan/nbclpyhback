@@ -7,9 +7,9 @@ tables PayM_AdjHR / PayM_AdjPF / PayM_AdjNPF, which the wages process
 
 As in legacy, an entry is a document keyed by (branch, FNEDate, DeptCode,
 WShift) holding employee lines; saving deletes the document and re-inserts
-its lines. FNEDate is the selected pay period's TO_DATE, and a period
-earlier than the branch's latest FNEDate is refused (legacy "You can't make
-Earlier Day Entry").
+its lines. FNEDate is the selected pay period's TO_DATE. (The legacy "You
+can't make Earlier Day Entry" check, which refused a period earlier than the
+branch's latest FNEDate, is currently commented out in save.)
 
 Adjustment Hour: the user keys hours; Adj_Day = hours / shift hours,
 Adj_BSAmt = hours x FBasic / FBasic_HR (PayOWagesRate) and Adj_DAAmt =
@@ -298,12 +298,14 @@ def pay_adj_save(
         if kind == "hour" and shift_hr <= 0:
             raise HTTPException(status_code=400, detail=f"Shift {shift} has no working hours")
 
-        last = db.execute(text(f"SELECT MAX(FNEDate) FROM {tbl} WHERE branch_id = :b"), {"b": b}).scalar()
-        if last and last > fne:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Previous FNE date is {last:%d/%m/%Y} — you can't make an earlier entry",
-            )
+        # Last-fortnight restriction disabled: entries for a period earlier than the
+        # branch's latest FNEDate are now allowed.
+        # last = db.execute(text(f"SELECT MAX(FNEDate) FROM {tbl} WHERE branch_id = :b"), {"b": b}).scalar()
+        # if last and last > fne:
+        #     raise HTTPException(
+        #         status_code=400,
+        #         detail=f"Previous FNE date is {last:%d/%m/%Y} — you can't make an earlier entry",
+        #     )
 
         eb_ids = []
         for i, ln in enumerate(lines, 1):
