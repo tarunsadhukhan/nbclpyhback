@@ -8,7 +8,8 @@ approved daily_attendance (legacy AttendanceReport) — not pay_attendance, whic
 only the Wages Process fills. An employee is eligible (SP_HolidayProcessing) when:
   * they have approved duty (attendance_type R) inside the wages period,
   * their duty hours (net working + night allowance, legacy Work_HR + Night_HR)
-    reach MIN_DUTY_HOURS on the previous date (PDate) AND on the next date (NDate),
+    reach MIN_DUTY_HOURS on the previous date (PDate) AND on the next date (NDate)
+    — when that date is the worker's weekly rest day, on PDate - 1 / NDate + 1 instead,
   * they are not outsider / contractor / staff (legacy Grade = MILL-WORKMEN).
 Each gets HOLIDAY_HOURS.
 
@@ -22,8 +23,9 @@ employees.
 Processed rows are manual = 0 and are replaced on every run; rows keyed by hand
 (manual = 1) are kept and those employees skipped.
 
-ponytail: skipped SP rules — rest-day fallback (legacy RestDay is blank for
-~all workers) and the PayWHolidayEligShift shift-hours rule (no table here).
+The rest day is hrms_ed_official_details.off_day (1=Sun..7=Sat, legacy RestDay).
+
+ponytail: skipped SP rule — PayWHolidayEligShift shift-hours rule (no table here).
 """
 
 from datetime import date
@@ -239,9 +241,11 @@ def holiday_process(
       => Eligible = (3) AND (4).     SP: Eligible = 'Y' WHERE PrevHR >= 8 AND NextHR >= 8
          Not eligible -> no row.     SP: DELETE ... IsManual = 'A' AND Eligible = 'N'
 
+    Rest day: when PDate / NDate falls on the worker's weekly rest day (off_day),
+    rule 3 looks at PDate - 1 and rule 4 at NDate + 1 instead.
+         SP: WDate = DATEADD(d,-1,@SP_PDate) / DATEADD(d,1,@SP_NDate) and RestDay = @PRestDay / @NRestDay
+
     Not ported from the SP:
-      * Rest-day fallback (use PDate-1 / NDate+1 when PDate / NDate is the worker's
-        rest day): legacy RestDay is blank for all workers, so it never applies.
       * PayWHolidayEligShift shift-hours rule: table not in this DB (no rows after 05/2026).
     """
     try:
@@ -274,12 +278,18 @@ def holiday_process(
             DELETE FROM hrms_holiday_transactions
             WHERE branch_id = :branch_id AND holiday_id = :holiday_id AND manual = 0
         """), params)
-        # Employees with >= 8 duty hours (net + night allowance) on one date — rules 3 and 4.
-        day_hours = lambda day: f"""
+        # Employees with >= 8 duty hours (net + night allowance) on one date — rules 3 and 4;
+        # shift = the day used instead when that date is the employee's rest day.
+        def day_hours(day: str, shift: int) -> str:
+            return f"""
             SELECT d.eb_id FROM daily_attendance d LEFT JOIN spell_mst sp ON sp.spell_id = d.spell_id
-            WHERE {DUTY_WHERE} AND d.attendance_date = :{day}
+            WHERE {DUTY_WHERE}
+              AND d.attendance_date IN (:{day}, DATE_ADD(:{day}, INTERVAL {shift} DAY))
+              AND d.attendance_date = IF(
+                  EXISTS (SELECT 1 FROM hrms_ed_official_details r
+                          WHERE r.eb_id = d.eb_id AND r.active = 1 AND r.off_day = DAYOFWEEK(:{day})),
+                  DATE_ADD(:{day}, INTERVAL {shift} DAY), :{day})
             GROUP BY d.eb_id HAVING {DUTY_HOURS} >= :min_hours"""
-        # Rest-day fallback of the SP is not ported: legacy RestDay is blank for all workers.
         result = db.execute(text(f"""
             INSERT INTO hrms_holiday_transactions
                 (holiday_id, eb_id, holiday_hours, eligibility_date, branch_id, updated_by, manual)
@@ -288,9 +298,9 @@ def holiday_process(
             FROM (SELECT DISTINCT d.eb_id FROM daily_attendance d
                   WHERE {DUTY_WHERE} AND d.attendance_date BETWEEN :from_date AND :to_date) c
             -- rule 3: >= 8 duty hours on the previous date (PDate)
-            JOIN ({day_hours("attendance_date")}) prev ON prev.eb_id = c.eb_id
+            JOIN ({day_hours("attendance_date", -1)}) prev ON prev.eb_id = c.eb_id
             -- rule 4: >= 8 duty hours on the next date (NDate)
-            JOIN ({day_hours("next_date")}) nxt ON nxt.eb_id = c.eb_id
+            JOIN ({day_hours("next_date", 1)}) nxt ON nxt.eb_id = c.eb_id
             LEFT JOIN hrms_ed_official_details o ON o.eb_id = c.eb_id AND o.active = 1
             LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
             -- rule 2: mill workmen only (legacy Grade = MILL-WORKMEN)

@@ -536,9 +536,8 @@ WHERE e.inst_adv > 0
 
 -- =====================================================================================
 -- 13. winding production  ->  Incentive_Amt
---     Steps 13, 14, 16, 17: the production amount goes into Incentive_Amt (step 15 loom
---     production goes into VBasic_Amt, as in legacy);
---     updt_from tells which production it came from.
+--     Only steps 13 and 13b pay production incentive: loom, sewing, beaming and press
+--     production go into VBasic_Amt (steps 15, 27d, 27g, 27h), as in legacy.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -561,10 +560,17 @@ GROUP BY
 
 
 -- =====================================================================================
--- 14. beaming prod  ->  Incentive_Amt
---     beaming_production is per machine + shift, not per worker. Each worker gets
---     the machine's rate per man-hour (amount / divisible_hrs) x the regular hours he
---     attended on that machine in that shift during the fortnight.
+-- 13b. Winding / spinning occupation incentive  ->  Incentive_Amt        updt_from WDGOCP / SPGOCP
+--     Legacy SP_WagesProcessing_GetOthAmt "INCENTIVE" (PayOProdOcp), added by GetRate to the
+--     winders' own production incentive (step 13) with no category restriction.
+--       worker rate = incentive amount / production hours of a cop winder (0501)
+--       shift rate  = average of the worker rates, weighted by hours worked as 0501 in the shift
+--       incentive   = regular hours in the occupation and shift x shift rate x factor
+--         0503 winder sirder 1.5      0504 winder mazdoor 0.75
+--         0401 pair spinner 1.25      0402 single spinner 1         0403 spinning sirder 1.37
+--         0404 spinner mazdoor, 0405 sliver feeder, 0406 helper, 0407 reliver 0.91
+--     1.37 and 0.91 are 1.21875 x 0.75 (x 1.5) cut to 2 decimals: legacy @IncRate is Numeric(10,2).
+--     Checked against the legacy wages of 31/08/2026: all 278 workers of dept 04 / 05 agree.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -576,36 +582,79 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
 SELECT
     a.eb_id,
     @period_id,
-    ROUND(SUM(a.hrs * p.rate_per_hr), 2),
-    'BMGPROD'
+    SUM(ROUND(a.hrs * r.rate * a.factor, 2)),
+    a.tag
 FROM (
-    SELECT da.eb_id, e.mc_id, sh.shift_name,
-           SUM(da.working_hours - da.idle_hours) AS hrs
-    FROM nbjcl.daily_ebmc_attendance e
-    INNER JOIN nbjcl.daily_attendance da ON da.daily_atten_id = e.daily_atten_id
-    INNER JOIN nbjcl.spell_mst sp ON sp.spell_id = da.spell_id
-    INNER JOIN nbjcl.shift_mst sh ON sh.shift_id = sp.shift_id
-    WHERE e.is_active = 1
-      AND da.branch_id = @branch_id
+    SELECT da.eb_id, sh.shift_name, dm.occu_code, oc.factor, oc.tag,
+           SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
+    FROM nbjcl.daily_attendance da
+    INNER JOIN nbjcl.designation_mst dm
+        ON dm.designation_id = da.worked_designation_id
+    INNER JOIN nbjcl.spell_mst sp
+        ON sp.spell_id = da.spell_id
+    INNER JOIN nbjcl.shift_mst sh
+        ON sh.shift_id = sp.shift_id
+    INNER JOIN (
+        SELECT '0503' AS occ, 1.5 AS factor, 'WDGOCP' AS tag
+        UNION ALL SELECT '0504', 0.75, 'WDGOCP'
+        UNION ALL SELECT '0401', 1.25, 'SPGOCP'
+        UNION ALL SELECT '0402', 1,    'SPGOCP'
+        UNION ALL SELECT '0403', 1.37, 'SPGOCP'
+        UNION ALL SELECT '0404', 0.91, 'SPGOCP'
+        UNION ALL SELECT '0405', 0.91, 'SPGOCP'
+        UNION ALL SELECT '0406', 0.91, 'SPGOCP'
+        UNION ALL SELECT '0407', 0.91, 'SPGOCP'
+    ) oc
+        ON oc.occ = dm.occu_code
+    WHERE da.branch_id = @branch_id
       AND da.attendance_date BETWEEN @from_date AND @to_date
       AND da.is_active = 1
       AND da.status_id = 3
       AND da.attendance_type = 'R'
-    GROUP BY da.eb_id, e.mc_id, sh.shift_name
+    GROUP BY da.eb_id, sh.shift_name, dm.occu_code, oc.factor, oc.tag
 ) a
 INNER JOIN (
-    SELECT b.machine_id, b.shift,
-           SUM(b.amount) / NULLIF(SUM(b.divisible_hrs), 0) AS rate_per_hr
-    FROM nbjcl.beaming_production b
-    WHERE b.branch_id = @branch_id
-      AND b.active = 1
-      AND b.prod_date BETWEEN @from_date AND @to_date
-    GROUP BY b.machine_id, b.shift
-) p
-    ON p.machine_id = a.mc_id
-    AND p.shift = CONVERT(a.shift_name USING utf8mb4)
-GROUP BY
-    a.eb_id;
+    SELECT c.shift_name, SUM(c.hrs * IFNULL(w.rate, 0)) / SUM(c.hrs) AS rate
+    FROM (
+        SELECT da.eb_id, sh.shift_name,
+               SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
+        FROM nbjcl.daily_attendance da
+        INNER JOIN nbjcl.designation_mst dm
+            ON dm.designation_id = da.worked_designation_id
+        INNER JOIN nbjcl.spell_mst sp
+            ON sp.spell_id = da.spell_id
+        INNER JOIN nbjcl.shift_mst sh
+            ON sh.shift_id = sp.shift_id
+        WHERE da.branch_id = @branch_id
+          AND da.attendance_date BETWEEN @from_date AND @to_date
+          AND da.is_active = 1
+          AND da.status_id = 3
+          AND da.attendance_type IN ('R', 'O')
+          AND dm.occu_code = '0501'
+        GROUP BY da.eb_id, sh.shift_name
+        HAVING SUM(da.working_hours - IFNULL(da.idle_hours, 0)) > 0
+    ) c
+    LEFT JOIN (
+        SELECT wp.eb_id, SUM(wp.amount) / NULLIF(SUM(wp.prod_hrs), 0) AS rate
+        FROM nbjcl.winding_production wp
+        WHERE wp.branch_id = @branch_id
+          AND wp.active = 1
+          AND wp.prod_date BETWEEN @from_date AND @to_date
+        GROUP BY wp.eb_id
+    ) w
+        ON w.eb_id = c.eb_id
+    GROUP BY c.shift_name
+) r
+    ON r.shift_name = a.shift_name
+GROUP BY a.eb_id, a.tag
+HAVING SUM(ROUND(a.hrs * r.rate * a.factor, 2)) <> 0;
+
+
+-- =====================================================================================
+-- 14. (removed) beaming prod
+--     Beaming production is paid as VBasic_Amt in step 27g, to beamers (0701-0703) only, as
+--     in legacy. The step here also paid it as Incentive_Amt to everyone on the machine.
+-- =====================================================================================
 
 
 -- =====================================================================================
@@ -640,80 +689,26 @@ GROUP BY
 
 
 -- =====================================================================================
--- 16. sewing prod  ->  Incentive_Amt
---     finishing_production = the mill's SEWING sheet (hirakol / hemming).
+-- 16. (removed) sewing prod
+--     Sewing production (hirakol / hemming) is paid once, as VBasic_Amt, in step 27d, as in
+--     legacy. Also adding finishing_production to Incentive_Amt here paid it twice.
 -- =====================================================================================
-INSERT INTO nbjcl.nbjcl_wages_data_collection
-(
-    eb_id,
-    period_id,
-    Incentive_Amt,
-    updt_from
-)
-SELECT
-    f.eb_id,
-    @period_id,
-    ROUND(SUM(f.amount), 2),
-    'SWGPROD'
-FROM nbjcl.finishing_production f
-WHERE f.branch_id = @branch_id
-  AND f.active = 1
-  AND f.prod_date BETWEEN @from_date AND @to_date
-GROUP BY
-    f.eb_id;
 
 
 -- =====================================================================================
--- 17. press prod  ->  Incentive_Amt
---     Same allocation as beaming, with the press sheet's own rate:
---     amount / (divisible_hrs - lost_hrs).
+-- 17. (removed) press prod
+--     Press production is paid as VBasic_Amt in step 27h, to pressmen (1201-1204) only, as in
+--     legacy. The step here paid Incentive_Amt to everyone on the press machine (calender
+--     feeder / receiver, mazdoor ...) and paid the pressmen twice.
 -- =====================================================================================
-INSERT INTO nbjcl.nbjcl_wages_data_collection
-(
-    eb_id,
-    period_id,
-    Incentive_Amt,
-    updt_from
-)
-SELECT
-    a.eb_id,
-    @period_id,
-    ROUND(SUM(a.hrs * p.rate_per_hr), 2),
-    'PRSPROD'
-FROM (
-    SELECT da.eb_id, e.mc_id, sh.shift_name,
-           SUM(da.working_hours - da.idle_hours) AS hrs
-    FROM nbjcl.daily_ebmc_attendance e
-    INNER JOIN nbjcl.daily_attendance da ON da.daily_atten_id = e.daily_atten_id
-    INNER JOIN nbjcl.spell_mst sp ON sp.spell_id = da.spell_id
-    INNER JOIN nbjcl.shift_mst sh ON sh.shift_id = sp.shift_id
-    WHERE e.is_active = 1
-      AND da.branch_id = @branch_id
-      AND da.attendance_date BETWEEN @from_date AND @to_date
-      AND da.is_active = 1
-      AND da.status_id = 3
-      AND da.attendance_type = 'R'
-    GROUP BY da.eb_id, e.mc_id, sh.shift_name
-) a
-INNER JOIN (
-    SELECT b.machine_id, b.shift,
-           SUM(b.amount) / NULLIF(SUM(b.divisible_hrs - IFNULL(b.lost_hrs, 0)), 0) AS rate_per_hr
-    FROM nbjcl.press_production b
-    WHERE b.branch_id = @branch_id
-      AND b.active = 1
-      AND b.prod_date BETWEEN @from_date AND @to_date
-    GROUP BY b.machine_id, b.shift
-) p
-    ON p.machine_id = a.mc_id
-    AND p.shift = CONVERT(a.shift_name USING utf8mb4)
-GROUP BY
-    a.eb_id;
 
 
 -- =====================================================================================
 -- 18. beamchange amt  ->  BeamChange_Amt
 --     misc_earn_mst rule 'BEAM CHANGES' (per-hour rate) x regular hours worked in the
 --     rule's department, for the rule's designation / category when the rule names one.
+--     Legacy SP_WagesProcessing_Daily: 0.35 per regular hour in dept 07, category 07, rounded
+--     on every attendance row.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -725,7 +720,7 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
 SELECT
     da.eb_id,
     @period_id,
-    ROUND(SUM((da.working_hours - da.idle_hours) * m.rate_per_hr), 2),
+    SUM(ROUND((da.working_hours - IFNULL(da.idle_hours, 0)) * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'BEAMCHG'
 FROM nbjcl.daily_attendance da
 INNER JOIN nbjcl.sub_dept_mst sd
@@ -750,6 +745,9 @@ GROUP BY
 
 -- =====================================================================================
 -- 19. oil amount  ->  Oil_Amt      (misc_earn_mst rule 'OIL CHARGE')
+--     Legacy SP_WagesProcessing_Daily: (regular hours + night hours) x rate, rounded on every
+--     attendance row. Night hours as legacy Attn_Process: C shift of 5 hrs or more, hours x
+--     0.066667 (x 0.0625 in dept 16 / 17), 2 decimals.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -761,11 +759,21 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
 SELECT
     da.eb_id,
     @period_id,
-    ROUND(SUM((da.working_hours - da.idle_hours) * m.rate_per_hr), 2),
+    SUM(ROUND(
+        (da.working_hours - IFNULL(da.idle_hours, 0)
+         + CASE WHEN sp.spell_name = 'C' AND da.working_hours - IFNULL(da.idle_hours, 0) >= 5
+                THEN ROUND((da.working_hours - IFNULL(da.idle_hours, 0))
+                           * CASE WHEN dp.dept_code IN ('16', '17') THEN 0.0625 ELSE 0.066667 END, 2)
+                ELSE 0 END)
+        * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'OIL'
 FROM nbjcl.daily_attendance da
 INNER JOIN nbjcl.sub_dept_mst sd
     ON sd.sub_dept_id = da.worked_department_id
+INNER JOIN nbjcl.dept_mst dp
+    ON dp.dept_id = sd.dept_id
+LEFT JOIN nbjcl.spell_mst sp
+    ON sp.spell_id = da.spell_id
 INNER JOIN nbjcl.hrms_ed_official_details o
     ON o.eb_id = da.eb_id AND o.active = 1
 INNER JOIN nbjcl.misc_earn_mst m
@@ -859,6 +867,10 @@ GROUP BY
 
 -- =====================================================================================
 -- 22. misc earn  ->  MiscEarn      (misc_earn_mst rule 'MISC EARN')
+--     Legacy SP_WagesProcessing_Daily (summed by GetRate): regular hours x rate of the worked
+--     occupation, rounded on every attendance row, then summed. Occupations:
+--       0316 / 0334 -> 1.25,  0322 / 0323 / 0335 -> 0.78125,  1705 only -> 0.240385
+--     The rate is cast to 6 decimals so ROUND is exact (half up), as legacy Numeric.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -870,7 +882,7 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
 SELECT
     da.eb_id,
     @period_id,
-    ROUND(SUM((da.working_hours - da.idle_hours) * m.rate_per_hr), 2),
+    SUM(ROUND((da.working_hours - IFNULL(da.idle_hours, 0)) * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'MISC'
 FROM nbjcl.daily_attendance da
 INNER JOIN nbjcl.sub_dept_mst sd
@@ -973,7 +985,8 @@ HAVING SUM(h.Adj_DAAmt) <> 0;
 --     atten_incentive_mst rule of the worker's category. Eligible when
 --     WK HRS + NS HRS + HOLIDAY HRS + LEAVE HRS >= eligibility_hrs (96); paid on
 --     WK HRS + NS HRS: amount x ROUND(hours / per_hrs).
---     Reads the hours collected by steps 1-4, so it must run after them.
+--     WK HRS includes the hour adjustments (ADJHR), as legacy PayWages.Work_HR does.
+--     Reads the hours collected by steps 1-4 and 9, so it must run after them.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -995,7 +1008,7 @@ FROM (
            SUM(dc.stl_days) * 8  AS leave_hrs
     FROM nbjcl.nbjcl_wages_data_collection dc
     WHERE dc.period_id = @period_id
-      AND dc.updt_from IN ('ATT', 'NSH', 'FEST', 'STL')
+      AND dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST', 'STL')
     GROUP BY dc.eb_id
 ) x
 INNER JOIN nbjcl.hrms_ed_official_details o

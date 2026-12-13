@@ -48,6 +48,7 @@ the module guides are the primary reference).
 | `docs/accounting-module-design.md` | Accounting module design |
 | `docs/bom_costing_db_instructions_1.md` | BOM costing database setup |
 | `docs/hrms-payroll-design.md` | HRMS payroll creation (Payroll / Payscheme / components) |
+| `docs/holiday-process.md` | Holiday Process eligibility rules (from `SP_HolidayProcessing`), how to run and check it |
 | `docs/TENANT_PROVISIONING.md` | New tenant provisioning workflow |
 | `docs/yarn-quality/` | Yarn-quality feature docs (see `docs/yarn-quality/INDEX.md`) |
 | `docs/changelogs/` | Historical change logs |
