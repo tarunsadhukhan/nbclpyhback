@@ -1077,3 +1077,40 @@ class TblPayslipPrintComponent(Base):
 	is_active: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
 	updated_by: Mapped[int | None] = mapped_column(Integer, nullable=True)
 	updated_date_time: Mapped[datetime] = mapped_column(TIMESTAMP, nullable=False, server_default=func.current_timestamp())
+
+
+# ── Daily Shift Wise Hands layout (NBJCL Reports, legacy workbook DLY HAND.xlsx) ──
+# Sections / rows of the report in print order, department -> row, category -> column abbreviation.
+# Created on nbjcl only (dbqueries/migrations/nbjcl_hands_complement_tables.sql).
+class HandsComplementSectionMst(Base):
+	__tablename__ = "hands_complement_section_mst"
+	section_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+	branch_id: Mapped[int] = mapped_column(Integer, nullable=False)
+	section_order: Mapped[int] = mapped_column(Integer, nullable=False)
+	total_label: Mapped[str | None] = mapped_column(String(60), nullable=True)
+	active: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+
+
+class HandsComplementRowMst(Base):
+	__tablename__ = "hands_complement_row_mst"
+	row_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+	section_id: Mapped[int] = mapped_column(Integer, nullable=False)
+	row_code: Mapped[str] = mapped_column(String(10), nullable=False)
+	row_name: Mapped[str] = mapped_column(String(60), nullable=False)
+	row_order: Mapped[int] = mapped_column(Integer, nullable=False)
+	is_default: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+	active: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+
+
+class HandsComplementDeptMap(Base):
+	__tablename__ = "hands_complement_dept_map"
+	dept_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+	row_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class HandsComplementCataMap(Base):
+	__tablename__ = "hands_complement_cata_map"
+	cata_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+	abbr: Mapped[str | None] = mapped_column(String(20), nullable=True)
+	col_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
+	row_id: Mapped[int | None] = mapped_column(Integer, nullable=True)

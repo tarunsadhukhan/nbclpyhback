@@ -11,3 +11,6 @@ docker-backup/
 
 # local env copies (credentials)
 dbqueries/env/
+
+# SQL Server login
+.sqlserver.env

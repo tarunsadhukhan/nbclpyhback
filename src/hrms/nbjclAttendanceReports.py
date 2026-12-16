@@ -20,6 +20,7 @@ and designation_mst has no occupation code, so occupations show by name. Each re
 filter that matters most (shift, department or main shift); add the rest when someone needs them.
 """
 import collections
+import itertools
 import logging
 from datetime import date, datetime, timedelta
 
@@ -521,6 +522,123 @@ def dept_ocp_hands(db, b, f, t, extra):
     return cols, _layout(det, [lambda d: d["k_dept"]], ["a", "b", "c", "total"], "grp", "desig")
 
 
+HANDS_SHIFTS = ("A", "B", "C")
+
+
+def _hands_layout(db, b: int):
+    """Rows of the branch's Daily Shift Wise Hands in print order (hands_complement_section_mst / _row_mst),
+    the department -> row map and the category -> (abbreviation, column order, row override) map."""
+    layout = db.execute(text("""
+        SELECT s.section_id, s.total_label, r.row_id, r.row_name, r.is_default
+        FROM hands_complement_section_mst s
+        JOIN hands_complement_row_mst r ON r.section_id = s.section_id AND r.active = 1
+        WHERE s.branch_id = :b AND s.active = 1
+        ORDER BY s.section_order, r.row_order"""), {"b": b}).fetchall()
+    dept_row = {m.dept_id: m.row_id for m in db.execute(text("""
+        SELECT m.dept_id, m.row_id FROM hands_complement_dept_map m
+        JOIN dept_mst d ON d.dept_id = m.dept_id WHERE d.branch_id = :b"""), {"b": b}).fetchall()}
+    cata = {m.cata_id: m for m in db.execute(text("""
+        SELECT m.cata_id, NULLIF(TRIM(m.abbr), '') AS abbr, m.col_order, m.row_id FROM hands_complement_cata_map m
+        JOIN category_mst c ON c.cata_id = m.cata_id WHERE c.branch_id = :b"""), {"b": b}).fetchall()}
+    return layout, dept_row, cata
+
+
+def daily_shift_wise_hands(db, b, f, t, extra):
+    """DLY HAND.xlsx sheet FINAL ("Complement"): on one date, hands (employees present on duty) per
+    report row, split by main shift A / B / C and, within each shift, by category abbreviation.
+
+    The layout is data (see dbqueries/migrations/nbjcl_hands_complement_tables.sql): sections and rows
+    in print order, each section closed by its total label, then the Grand Total; departments map to
+    rows (an unmapped one counts on the row marked is_default); categories map to abbreviations (sheet
+    CATMAST; unmapped ones show the first 7 characters of their name, as the workbook did) and may send
+    their employees to a fixed row whatever the department (CONTRACTOR -> 303). A row with nobody
+    present is shown blank. Each column carries its shift as `group` ("A SHIFT"...), which the page
+    merges above the shift's category columns and its TOTAL, like the workbook's two header rows."""
+    layout, dept_row, cata = _hands_layout(db, b)
+    if not layout:
+        raise HTTPException(status_code=400, detail="Daily Shift Wise Hands is not set up for this branch")
+    default_row = next((r.row_id for r in layout if r.is_default), None)
+
+    rows = db.execute(text("""
+        SELECT sd.dept_id, o.catagory_id AS cata_id, IFNULL(cm.cata_desc, 'UNASSIGNED') AS cata_desc,
+               sh.shift_name AS shift, COUNT(DISTINCT da.eb_id) AS hands
+        FROM daily_attendance da
+        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+        LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
+        JOIN spell_mst sp ON sp.spell_id = da.spell_id
+        JOIN shift_mst sh ON sh.shift_id = sp.shift_id
+        WHERE da.branch_id = :b AND da.attendance_date = :t AND da.is_active = 1
+          AND CAST(da.status_id AS UNSIGNED) = 3 AND IFNULL(da.attendance_type, '') <> 'O'
+        GROUP BY 1, 2, 3, 4"""), {"b": b, "t": t}).fetchall()
+
+    # columns: every abbreviation of the category map in its column order, then fallbacks met today
+    col_order: dict[str, tuple] = {}
+    for m in cata.values():
+        if m.abbr:
+            key = (m.col_order if m.col_order is not None else 9999, m.abbr)
+            col_order[m.abbr] = min(col_order.get(m.abbr, key), key)
+
+    def abbr_of(r) -> str:
+        m = cata.get(r.cata_id)
+        return m.abbr if m and m.abbr else r.cata_desc.strip()[:7]
+
+    for r in rows:
+        col_order.setdefault(abbr_of(r), (10000, abbr_of(r)))
+    abbrs = sorted(col_order, key=col_order.get)
+    keys = {a: f"c{i}" for i, a in enumerate(abbrs)}
+    fields = [f"{s.lower()}_{keys[a]}" for s in HANDS_SHIFTS for a in abbrs] \
+        + [f"{s.lower()}_total" for s in HANDS_SHIFTS] + ["grand"]
+
+    lines: dict[int, dict] = {}
+    unplaced = 0.0
+    for r in rows:
+        if r.shift not in HANDS_SHIFTS:
+            continue
+        m = cata.get(r.cata_id)
+        row_id = (m.row_id if m and m.row_id else None) or dept_row.get(r.dept_id) or default_row
+        if row_id is None:
+            unplaced += float(r.hands)
+            continue
+        line = lines.setdefault(row_id, collections.defaultdict(float))
+        s = r.shift.lower()
+        line[f"{s}_{keys[abbr_of(r)]}"] += float(r.hands)
+        line[f"{s}_total"] += float(r.hands)
+        line["grand"] += float(r.hands)
+    if unplaced:
+        raise HTTPException(status_code=400, detail=(
+            f"{int(unplaced)} hands belong to departments with no report row and no default row is set up"))
+
+    def totals(row_ids) -> dict:
+        tot = dict.fromkeys(fields, 0)
+        for rid in row_ids:
+            for fld in fields:
+                tot[fld] += round(lines.get(rid, {}).get(fld, 0.0))
+        return tot
+
+    out: list[dict] = []
+    for _, section in itertools.groupby(layout, key=lambda r: r.section_id):
+        section = list(section)
+        for r in section:
+            v = lines.get(r.row_id)
+            # nobody present: the row is listed with its cells left blank, as on the workbook
+            out.append({"dept": r.row_name, **({fld: round(v.get(fld, 0.0)) for fld in fields} if v else {})})
+        if section[0].total_label:
+            out.append({"dept": section[0].total_label, **totals(r.row_id for r in section)})
+    out.append({"dept": "Grand Total :", **totals(lines)})
+
+    def hands_col(field: str, header: str, group: str | None, width: int) -> dict:
+        return {**_num(field, header, width), "decimals": 0, "align": "center",
+                **({"group": group} if group else {})}
+
+    cols = [_col("dept", "DEPT", width=230)]
+    for s in HANDS_SHIFTS:
+        cols += [hands_col(f"{s.lower()}_{keys[a]}", a, f"{s} SHIFT", 70) for a in abbrs]
+        cols.append(hands_col(f"{s.lower()}_total", "TOTAL", f"{s} SHIFT", 80))
+    cols.append(hands_col("grand", "GRAND TOTAL", None, 100))
+    return cols, out
+
+
 # key = last segment of the seeded menu path hrms/nbjclreports/attendanceRegister/<key>
 # (run_seed_nbjcl_reports_menu.py camel-cases the legacy report name)
 REPORTS: dict[str, dict] = {
@@ -540,6 +658,7 @@ REPORTS: dict[str, dict] = {
     "fortNightWiseWorkerWiseHands": {"title": "Fort Night Wise Worker Wise Hands", "dates": "range", "extra": "main_shift", "build": worker_wise_hours},
     "attendanceTimeReport": {"title": "Attendance Time Report", "dates": "single", "extra": "shift", "build": time_report},
     "deptWiseOcpWiseHandsSummary": {"title": "Dept. Wise. Ocp. Wise Hands Summary", "dates": "range", "extra": "dept", "build": dept_ocp_hands},
+    "dailyShiftWiseHands": {"span": "day", "title": "Daily Shift Wise Hands", "dates": "single", "extra": None, "build": daily_shift_wise_hands, "fill_page": True},
 }
 EXTRA_LABELS = {"shift": "Shift", "dept": "Department", "main_shift": "Main Shift"}
 
@@ -575,6 +694,7 @@ def attendance_register_setup(
     options = {"shift": [{"value": s, "label": s} for s in shifts],
                "main_shift": [{"value": s, "label": s} for s in main], "dept": depts}
     reports = {k: {"title": v["title"], "dates": v["dates"], "span": v.get("span", "fortnight"),
+                   "fill_page": v.get("fill_page", False),
                    "extra": ({"label": EXTRA_LABELS[v["extra"]],
                               "options": [{"value": "", "label": "All"}, *options[v["extra"]]]} if v["extra"] else None)}
                for k, v in REPORTS.items()}

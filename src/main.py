@@ -49,6 +49,12 @@ from src.hrms.reports import router as hrms_reports_router
 from src.hrms.nbjclAttendanceReports import router as nbjcl_attendance_reports_router
 from src.hrms.nbjclreports import router as nbjcl_reports_router
 from src.hrms.winsomereports import router as winsome_reports_router
+from src.hrms.hrmsDashboard import router as hrms_dashboard_router
+from src.production.productionDashboard import router as production_dashboard_router
+from src.masters.mastersDashboard import router as masters_dashboard_router
+from src.hrms.wagesDashboard import router as wages_dashboard_router
+from src.hrms.loanDashboard import router as loan_dashboard_router
+from src.hrms.otherMenusDashboard import router as other_menus_dashboard_router
 
 from src.masters.items import router as item_router
 from src.masters.warehouse import router as warehouse_router
@@ -339,6 +345,12 @@ app.include_router(hrms_reports_router, prefix="/api/hrmsReports", tags=["hrms-r
 app.include_router(nbjcl_attendance_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 app.include_router(nbjcl_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 app.include_router(winsome_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
+app.include_router(hrms_dashboard_router, prefix="/api/hrmsDashboard", tags=["hrms-dashboard"])
+app.include_router(production_dashboard_router, prefix="/api/productionDashboard", tags=["production-dashboard"])
+app.include_router(masters_dashboard_router, prefix="/api/mastersDashboard", tags=["masters-dashboard"])
+app.include_router(wages_dashboard_router, prefix="/api/wagesDashboard", tags=["wages-dashboard"])
+app.include_router(loan_dashboard_router, prefix="/api/loanDashboard", tags=["loan-dashboard"])
+app.include_router(other_menus_dashboard_router, prefix="/api/otherMenusDashboard", tags=["other-menus-dashboard"])
 app.include_router(hrms_cash_hands_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 
 # Sales routers
