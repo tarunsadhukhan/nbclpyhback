@@ -1,15 +1,16 @@
 """
 Press production entries (press_production) — production/pressproduction.
 
-One row per machine + date + shift + quality, straight from the mill's
-"PRESS" sheet (Q-CODE, type, prod pcs, rate, amount, MC no, shift, wk hrs,
-lost hrs, divisible hrs). The rate is NOT keyed in: it is resolved from the
-wages quality master (tbl_nbcl_wages_quality_mst) for the selected quality
-and snapshotted on the row; amount = rate * prod_qty, divisible_hrs =
-wk_hrs * 4 (beaming uses * 3) and rate_per_hrs = amount / (divisible_hrs -
-lost_hrs) are stored generated columns.
+Same document as the legacy "Prod - Press" screen (FrmProdPress, PayOProdPress): one
+document per fortnight + shift, one line per machine + quality holding the hours,
+divisible hours, lost hours and production. prod_date is the fortnight end date
+(F/N E. Date). There is no header table: a document is the active rows sharing branch,
+prod_date and shift.
 
-Rows are scoped by branch_id (company filter via branch_mst.co_id).
+The rate is NOT keyed in: it is resolved from the wages quality master
+(tbl_nbcl_wages_quality_mst) when a line is first added and snapshotted on the row.
+Divisible hours default to hours * 4 but can be keyed (div_hrs). Rate1-4 are
+display-only here — wages step 27h computes them.
 """
 
 from datetime import date
@@ -21,8 +22,8 @@ from sqlalchemy.sql import text
 from src.authorization.utils import get_current_user_with_refresh
 from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
-from src.hrms.outsiderRate import get_rate_shifts_query
 from src.models.hrms import PressProduction
+from src.production.beaming import get_fortnights_query, get_work_shifts_query
 
 router = APIRouter()
 
@@ -60,13 +61,20 @@ def get_press_prod_list_query():
     """)
 
 
-def get_press_prod_by_id_query():
+def get_press_doc_query():
+    """Active lines of one document, in entry order."""
     return text("""
-        SELECT press_prod_id, branch_id, prod_date, shift, machine_id,
-               quality_id, prod_qty, rate, amount, wk_hrs, lost_hrs,
-               divisible_hrs, rate_per_hrs, remarks, active
-        FROM press_production
-        WHERE press_prod_id = :record_id
+        SELECT p.press_prod_id, p.machine_id, mc.machine_name,
+               p.quality_id, q.quality_code, q.quality_desc,
+               p.prod_qty, p.rate, p.wk_hrs, p.divisible_hrs AS div_hrs, p.lost_hrs
+        FROM press_production p
+        LEFT JOIN machine_mst mc ON mc.machine_id = p.machine_id
+        LEFT JOIN tbl_nbcl_wages_quality_mst q ON q.quality_id = p.quality_id
+        WHERE p.active = 1
+          AND p.branch_id = :branch_id
+          AND p.prod_date = :prod_date
+          AND p.shift = :shift
+        ORDER BY p.press_prod_id
     """)
 
 
@@ -94,19 +102,6 @@ def get_quality_rate_query():
     return text("""
         SELECT quality_rate FROM tbl_nbcl_wages_quality_mst
         WHERE quality_id = :quality_id AND active = 1
-    """)
-
-
-def _duplicate_query():
-    """Same machine + date + shift + quality already entered (ignoring one id)."""
-    return text("""
-        SELECT COUNT(*) AS cnt FROM press_production
-        WHERE active = 1
-          AND machine_id = :machine_id
-          AND prod_date = :prod_date
-          AND shift = :shift
-          AND quality_id = :quality_id
-          AND (:record_id IS NULL OR press_prod_id <> :record_id)
     """)
 
 
@@ -141,32 +136,78 @@ def _num_or_none(body: dict, name: str) -> float | None:
     return val
 
 
-def _parse_body(body: dict) -> dict:
-    """Validate + normalise a create/edit payload into PressProduction columns
-    (everything except rate, which is resolved from the quality master)."""
-    raw_date = str(body.get("prod_date") or "").strip()
+def _doc_key(src) -> dict:
+    """branch_id + prod_date (fortnight end) + shift — identifies one document.
+    `src` is a JSON body or the query params."""
+    raw_date = str(src.get("prod_date") or "").strip()
     if not raw_date:
         raise HTTPException(status_code=400, detail="prod_date is required")
     try:
         prod_date = date.fromisoformat(raw_date[:10])
     except ValueError:
         raise HTTPException(status_code=400, detail="prod_date must be YYYY-MM-DD")
+    shift = str(src.get("shift") or "").strip().upper()
+    if not shift:
+        raise HTTPException(status_code=400, detail="shift is required")
+    return {"branch_id": _int(src, "branch_id"), "prod_date": prod_date, "shift": shift[:5]}
 
-    prod_qty = _num_or_none(body, "prod_qty")
-    if not prod_qty:
-        raise HTTPException(status_code=400, detail="prod_qty must be greater than 0")
 
-    return {
-        "branch_id": _int(body, "branch_id"),
-        "prod_date": prod_date,
-        "shift": (str(body.get("shift") or "").strip().upper() or "A")[:5],
-        "machine_id": _int(body, "machine_id"),
-        "quality_id": _int(body, "quality_id"),
-        "prod_qty": prod_qty,
-        "wk_hrs": _num_or_none(body, "wk_hrs"),
-        "lost_hrs": _num_or_none(body, "lost_hrs"),
-        "remarks": (str(body.get("remarks") or "").strip()[:255] or None),
+def _parse_line(line: dict) -> dict:
+    """One grid line. Divisible hours left empty fall back to hours * 4."""
+    values = {
+        "machine_id": _int(line, "machine_id"),
+        "quality_id": _int(line, "quality_id"),
+        "wk_hrs": _num_or_none(line, "wk_hrs"),
+        "div_hrs": _num_or_none(line, "div_hrs"),
+        "lost_hrs": _num_or_none(line, "lost_hrs") or 0.0,
+        "prod_qty": _num_or_none(line, "prod_qty"),
     }
+    if not values["wk_hrs"]:
+        raise HTTPException(status_code=400, detail="Prod_HR must be greater than 0")
+    if not values["prod_qty"]:
+        raise HTTPException(status_code=400, detail="Prod_KG must be greater than 0")
+    if values["div_hrs"] is None:
+        values["div_hrs"] = values["wk_hrs"] * 4
+    if values["lost_hrs"] >= values["div_hrs"]:
+        raise HTTPException(status_code=400, detail="LHR must be less than Div HR")
+    return values
+
+
+def _parse_lines(lines) -> dict[tuple[int, int], dict]:
+    """Every line keyed by machine + quality, which may appear only once."""
+    if not isinstance(lines, list) or not lines:
+        raise HTTPException(status_code=400, detail="At least one line is required")
+    parsed: dict[tuple[int, int], dict] = {}
+    for i, line in enumerate(lines, 1):
+        try:
+            values = _parse_line(line if isinstance(line, dict) else {})
+            key = (values["machine_id"], values["quality_id"])
+            if key in parsed:
+                raise HTTPException(status_code=400, detail="machine + quality already entered")
+        except HTTPException as e:
+            raise HTTPException(status_code=400, detail=f"Line {i}: {e.detail}")
+        parsed[key] = values
+    return parsed
+
+
+def _doc_rows(db: Session, key: dict) -> list[PressProduction]:
+    return (
+        db.query(PressProduction)
+        .filter_by(**key, active=1)
+        .order_by(PressProduction.press_prod_id)
+        .all()
+    )
+
+
+def _assert_unchanged(rows: list, line_ids) -> None:
+    """The document must still be the one the screen loaded (line_ids; empty = new document)."""
+    if [r.press_prod_id for r in rows] == sorted(line_ids or []):
+        return
+    raise HTTPException(
+        status_code=409,
+        detail="This entry was changed by someone else — reopen it and try again" if line_ids
+        else "An entry already exists for this period and shift — open it for editing",
+    )
 
 
 def _resolve_rate(db: Session, quality_id: int) -> float:
@@ -175,79 +216,6 @@ def _resolve_rate(db: Session, quality_id: int) -> float:
     if not row or row.quality_rate is None:
         raise HTTPException(status_code=400, detail="Selected press quality not found")
     return float(row.quality_rate)
-
-
-def _assert_not_duplicate(db: Session, values: dict, record_id: int | None) -> None:
-    dup = db.execute(_duplicate_query(), {
-        "machine_id": values["machine_id"],
-        "prod_date": values["prod_date"],
-        "shift": values["shift"],
-        "quality_id": values["quality_id"],
-        "record_id": record_id,
-    }).fetchone()
-    if dup and dup.cnt > 0:
-        raise HTTPException(
-            status_code=400,
-            detail="This machine already has an entry for this date, shift and quality — edit it instead",
-        )
-
-
-def _parse_bulk_header(body: dict) -> dict:
-    """branch_id/prod_date/shift shared by every line of a bulk-create payload
-    — same rules as _parse_body, minus the per-line fields."""
-    raw_date = str(body.get("prod_date") or "").strip()
-    if not raw_date:
-        raise HTTPException(status_code=400, detail="prod_date is required")
-    try:
-        prod_date = date.fromisoformat(raw_date[:10])
-    except ValueError:
-        raise HTTPException(status_code=400, detail="prod_date must be YYYY-MM-DD")
-
-    return {
-        "branch_id": _int(body, "branch_id"),
-        "prod_date": prod_date,
-        "shift": (str(body.get("shift") or "").strip().upper() or "A")[:5],
-    }
-
-
-def _parse_bulk_line(line: dict, index: int) -> dict:
-    """One grid row — same field rules as _parse_body's per-line fields, with
-    any error prefixed by row number so the UI can point at the failing line."""
-    try:
-        prod_qty = _num_or_none(line, "prod_qty")
-        if not prod_qty:
-            raise HTTPException(status_code=400, detail="prod_qty must be greater than 0")
-        return {
-            "machine_id": _int(line, "machine_id"),
-            "quality_id": _int(line, "quality_id"),
-            "prod_qty": prod_qty,
-            "wk_hrs": _num_or_none(line, "wk_hrs"),
-            "lost_hrs": _num_or_none(line, "lost_hrs"),
-        }
-    except HTTPException as e:
-        raise HTTPException(status_code=400, detail=f"Line {index + 1}: {e.detail}")
-
-
-def _parse_bulk_lines(lines) -> list[dict]:
-    """Validate + normalise every line, rejecting machine+quality pairs
-    duplicated within the same payload (DB-side duplicates are checked later,
-    per line, against existing rows)."""
-    if not isinstance(lines, list) or not lines:
-        raise HTTPException(status_code=400, detail="At least one line is required")
-
-    seen: set[tuple[int, int]] = set()
-    parsed = []
-    for i, line in enumerate(lines):
-        values = _parse_bulk_line(line if isinstance(line, dict) else {}, i)
-        key = (values["machine_id"], values["quality_id"])
-        if key in seen:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Line {i + 1}: duplicate machine + quality in this entry",
-            )
-        seen.add(key)
-        parsed.append(values)
-    return parsed
 
 
 # ─── Endpoints ────────────────────────────────────────────────────────────
@@ -260,30 +228,43 @@ def press_prod_setup(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Dropdown options: press machines, shifts and the press quality codes
-    with their per-unit rate."""
+    """Dropdown options: fortnights, shifts, press machines and the press quality
+    codes with their per-unit rate."""
     try:
+        co_id = request.query_params.get("co_id")
+        if not co_id:
+            raise HTTPException(status_code=400, detail="co_id is required")
+        branch_id = _branch_param(request)
+        periods = db.execute(get_fortnights_query(), {
+            "co_id": int(co_id), "branch_id": branch_id,
+        }).fetchall()
         machines = db.execute(get_press_machines_query(), {
             "dept_desc": _PRESS_DEPT,
         }).fetchall()
-        shifts = db.execute(get_rate_shifts_query()).fetchall()
+        shifts = db.execute(get_work_shifts_query(), {"branch_id": branch_id}).fetchall()
         qualities = db.execute(get_quality_options_query(), {
             "dept_desc": _PRESS_DEPT,
         }).fetchall()
 
         return {
             "data": {
+                "periods": [
+                    {"value": r.to_date.isoformat(), "label": r.name or r.to_date.isoformat()}
+                    for r in periods
+                ],
                 "machines": [
                     {"value": str(r.machine_id), "label": r.machine_name}
                     for r in machines
                 ],
                 "shifts": [
-                    {"value": r.spell_name, "label": r.spell_name} for r in shifts
+                    {"value": r.shift_name, "label": r.shift_name} for r in shifts
                 ],
                 "qualities": [
                     {
                         "value": str(m["quality_id"]),
                         "label": f"{m['quality_code']} - {m['quality_desc'] or ''}".rstrip(" -"),
+                        "quality_code": m["quality_code"],
+                        "quality_desc": m["quality_desc"],
                         "quality_rate": float(m["quality_rate"]) if m["quality_rate"] is not None else None,
                     }
                     for m in (dict(r._mapping) for r in qualities)
@@ -337,144 +318,79 @@ def get_press_prod_table(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.get("/get_press_prod_by_id/{record_id}")
-def get_press_prod_by_id(
-    record_id: int,
+@router.get("/press_prod_doc")
+def get_press_prod_doc(
     request: Request,
     response: Response,
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
+    """One document (?branch_id&prod_date&shift); no lines = not entered yet."""
     try:
-        row = db.execute(get_press_prod_by_id_query(), {"record_id": record_id}).fetchone()
-        if not row:
-            raise HTTPException(status_code=404, detail="Press production entry not found")
-        return {"data": dict(row._mapping)}
+        rows = db.execute(get_press_doc_query(), _doc_key(request.query_params)).fetchall()
+        return {"data": {"lines": [dict(r._mapping) for r in rows]}}
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.post("/press_prod_create")
-def press_prod_create(
+@router.post("/press_prod_doc_save")
+def press_prod_doc_save(
     request: Request,
     response: Response,
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    try:
-        values = _parse_body(parse_json_body(request))
-        _assert_not_duplicate(db, values, None)
-        rate = _resolve_rate(db, values["quality_id"])
+    """Create or replace one document. Body: {branch_id, prod_date, shift,
+    lines: [{machine_id, quality_id, wk_hrs, div_hrs, lost_hrs, prod_qty}],
+    line_ids: [ids as loaded]}.
 
-        record = PressProduction(**values, rate=rate, active=1)
-        db.add(record)
-        db.commit()
-        db.refresh(record)
-        return {
-            "message": "Press production entry created successfully",
-            "press_prod_id": record.press_prod_id,
-            "rate": record.rate,
-            "amount": record.amount,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.post("/press_prod_bulk_create")
-def press_prod_bulk_create(
-    request: Request,
-    response: Response,
-    db: Session = Depends(get_tenant_db),
-    token_data: dict = Depends(get_current_user_with_refresh),
-):
-    """Create several rows in one grid submit — shared branch/date/shift,
-    one machine+quality line per row — all-or-nothing in a single commit."""
+    Lines are matched by machine + quality: existing ones are updated in place and keep
+    their snapshotted rate, new ones take the master rate, missing ones are soft-deleted."""
     try:
         body = parse_json_body(request)
-        header = _parse_bulk_header(body)
-        lines = _parse_bulk_lines(body.get("lines"))
+        key = _doc_key(body)
+        lines = _parse_lines(body.get("lines"))
 
-        records = []
-        for i, line in enumerate(lines):
-            values = {**header, **line, "remarks": None}
-            try:
-                _assert_not_duplicate(db, values, None)
-            except HTTPException as e:
-                raise HTTPException(status_code=400, detail=f"Line {i + 1}: {e.detail}")
-            rate = _resolve_rate(db, values["quality_id"])
-            records.append(PressProduction(**values, rate=rate, active=1))
+        existing = _doc_rows(db, key)
+        _assert_unchanged(existing, body.get("line_ids"))
 
-        db.add_all(records)
+        for row in existing:
+            values = lines.pop((row.machine_id, row.quality_id), None)
+            if values is None:
+                row.active = 0
+                continue
+            for name, value in values.items():
+                setattr(row, name, value)
+        db.add_all([
+            PressProduction(**key, **values, rate=_resolve_rate(db, values["quality_id"]), active=1)
+            for values in lines.values()
+        ])
         db.commit()
-        for record in records:
-            db.refresh(record)
-
-        return {
-            "message": "Press production entries created successfully",
-            "created": len(records),
-            "ids": [record.press_prod_id for record in records],
-        }
+        return {"message": "Press production saved successfully"}
     except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@router.put("/press_prod_edit/{record_id}")
-def press_prod_edit(
-    record_id: int,
+@router.delete("/press_prod_doc_delete")
+def press_prod_doc_delete(
     request: Request,
     response: Response,
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
+    """Soft-delete (active = 0) one whole document (?branch_id&prod_date&shift)."""
     try:
-        values = _parse_body(parse_json_body(request))
-        existing = db.query(PressProduction).filter(
-            PressProduction.press_prod_id == record_id,
-        ).first()
-        if not existing:
+        rows = _doc_rows(db, _doc_key(request.query_params))
+        if not rows:
             raise HTTPException(status_code=404, detail="Press production entry not found")
-        _assert_not_duplicate(db, values, record_id)
-        rate = _resolve_rate(db, values["quality_id"])
-
-        for k, v in values.items():
-            setattr(existing, k, v)
-        existing.rate = rate
-        db.commit()
-        return {
-            "message": "Press production entry updated successfully",
-            "press_prod_id": record_id,
-        }
-    except HTTPException:
-        raise
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.delete("/press_prod_delete/{record_id}")
-def press_prod_delete(
-    record_id: int,
-    request: Request,
-    response: Response,
-    db: Session = Depends(get_tenant_db),
-    token_data: dict = Depends(get_current_user_with_refresh),
-):
-    """Soft-delete (active = 0), matching the list filter."""
-    try:
-        existing = db.query(PressProduction).filter(
-            PressProduction.press_prod_id == record_id,
-        ).first()
-        if not existing:
-            raise HTTPException(status_code=404, detail="Press production entry not found")
-        existing.active = 0
+        for row in rows:
+            row.active = 0
         db.commit()
         return {"message": "Press production entry deleted successfully"}
     except HTTPException:

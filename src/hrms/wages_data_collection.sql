@@ -164,7 +164,9 @@ GROUP BY
 
 -- =====================================================================================
 -- 4. STL Days  ->  stl_days
---    Approved (status 3) leave days of payable leave types falling inside the fortnight.
+--    Approved (status 3) days of payable leave types. A paid leave is entered in a fortnight
+--    (leave_ledger_allocation.pay_period_id) and paid whole in it, whatever its dates, as legacy
+--    pays PayJOLeave by its FNEDate. A leave without a period is paid by its dates.
 --    Branch 87 has no leave type named STL; its paid-leave types are the payable = 'Y' ones.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
@@ -175,22 +177,42 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
     updt_from
 )
 SELECT
-    lt.eb_id,
+    x.eb_id,
     @period_id,
-    COUNT(DISTINCT ltd.leave_date) AS stldays,
+    SUM(x.days) AS stldays,
     'STL'
-FROM nbjcl.leave_transactions lt
-INNER JOIN nbjcl.leave_tran_details ltd
-    ON ltd.ltran_id = lt.leave_transaction_id
-    AND ltd.is_active = 1
-INNER JOIN nbjcl.hrms_leave_types_mst ltm
-    ON ltm.leave_type_id = lt.leave_type_id
-WHERE lt.branch_id = @branch_id
-  AND lt.status = '3'
-  AND ltm.payable = 'Y'
-  AND ltd.leave_date BETWEEN @from_date AND @to_date
+FROM (
+    SELECT lt.eb_id, SUM(a.days_taken) AS days
+    FROM nbjcl.leave_ledger_allocation a
+    INNER JOIN nbjcl.leave_transactions lt
+        ON lt.leave_transaction_id = a.leave_transaction_id
+    INNER JOIN nbjcl.hrms_leave_types_mst ltm
+        ON ltm.leave_type_id = lt.leave_type_id
+    WHERE a.pay_period_id = @period_id
+      AND lt.branch_id = @branch_id
+      AND lt.status = '3'
+      AND ltm.payable = 'Y'
+    GROUP BY lt.eb_id
+    UNION ALL
+    SELECT lt.eb_id, COUNT(DISTINCT ltd.leave_date) AS days
+    FROM nbjcl.leave_transactions lt
+    INNER JOIN nbjcl.leave_tran_details ltd
+        ON ltd.ltran_id = lt.leave_transaction_id
+        AND ltd.is_active = 1
+    INNER JOIN nbjcl.hrms_leave_types_mst ltm
+        ON ltm.leave_type_id = lt.leave_type_id
+    WHERE lt.branch_id = @branch_id
+      AND lt.status = '3'
+      AND ltm.payable = 'Y'
+      AND ltd.leave_date BETWEEN @from_date AND @to_date
+      AND NOT EXISTS (
+          SELECT 1 FROM nbjcl.leave_ledger_allocation a
+          WHERE a.leave_transaction_id = lt.leave_transaction_id AND a.pay_period_id IS NOT NULL
+      )
+    GROUP BY lt.eb_id
+) x
 GROUP BY
-    lt.eb_id;
+    x.eb_id;
 
 
 -- =====================================================================================
@@ -1456,9 +1478,12 @@ GROUP BY a.eb_id;
 
 -- =====================================================================================
 -- 27h. Finishing press  ->  VBasic_Amt                                   updt_from VBASICPRS
---     Legacy GetOthAmt "12-FINISHING" as is: the press rows of the fortnight
---     (payoprodpress, FNEDate = period end, dept 12) already carry Prod_HR and Rate1-4
---     (FrmProdPress). An employee who worked the occupation in a shift is matched to EVERY
+--     Legacy GetOthAmt "12-FINISHING": the press rows of the fortnight (press_production,
+--     prod_date = period end, entered on the Press Production page). Rate1-4 as FrmProdPress
+--     saved them in PayOProdPress (all 233 rows checked), K = 0.03645 per machine hour:
+--       Rate1 = (ROUND(rate x prod, 3) - K x hours) / (divisible - lost hours)
+--       Rate2 = K x hours / 192     Rate3 = K x hours / 336     Rate4 = K x hours / 576
+--     An employee who worked the occupation in a shift is matched to EVERY
 --     press row of that shift; per shift and quality, the MACHINE hours and the rate are
 --     averaged across the rows:
 --       amount = AVG(Prod_HR) x AVG(rate)
@@ -1498,21 +1523,32 @@ FROM (
       AND dm.occu_code IN ('1201', '1202', '1203', '1204')
 ) a
 INNER JOIN (
-    SELECT m.WShift, m.QCode,
-           AVG(m.Prod_HR)         AS avg_hrs,
+    SELECT m.shift, m.quality_id,
+           AVG(m.hrs)             AS avg_hrs,
            AVG(m.Rate1 + m.Rate2) AS rate_1201,
            AVG(m.Rate1 + m.Rate3) AS rate_1202,
            AVG(m.Rate1 + m.Rate4) AS rate_1203
     FROM (
-        SELECT DISTINCT pr.WShift, pr.MachCode, pr.QCode, pr.Prod_HR, pr.Rate1, pr.Rate2, pr.Rate3, pr.Rate4
-        FROM nbjcl.payoprodpress pr
-        WHERE pr.branch_id = @branch_id
-          AND pr.FNEDate = @to_date
-          AND pr.DeptCode = '12'
+        SELECT p.shift, p.quality_id, p.hrs,
+               ROUND((ROUND(p.rate * p.qty, 3) - 0.03645 * p.hrs) / NULLIF(p.net_hrs, 0), 6) AS Rate1,
+               ROUND(0.03645 * p.hrs / 192, 6) AS Rate2,
+               ROUND(0.03645 * p.hrs / 336, 6) AS Rate3,
+               ROUND(0.03645 * p.hrs / 576, 6) AS Rate4
+        FROM (
+            SELECT pr.shift, pr.quality_id,
+                   CAST(pr.rate AS DECIMAL(10, 6))     AS rate,
+                   CAST(pr.prod_qty AS DECIMAL(10, 2)) AS qty,
+                   CAST(pr.wk_hrs AS DECIMAL(10, 2))   AS hrs,
+                   CAST(pr.divisible_hrs - IFNULL(pr.lost_hrs, 0) AS DECIMAL(10, 2)) AS net_hrs
+            FROM nbjcl.press_production pr
+            WHERE pr.branch_id = @branch_id
+              AND pr.prod_date = @to_date
+              AND pr.active = 1
+        ) p
     ) m
-    GROUP BY m.WShift, m.QCode
+    GROUP BY m.shift, m.quality_id
 ) r
-    ON r.WShift = CONVERT(a.shift_name USING utf8mb4)
+    ON r.shift = CONVERT(a.shift_name USING utf8mb4)
 INNER JOIN nbjcl.hrms_ed_official_details o
     ON o.eb_id = a.eb_id AND o.active = 1 AND o.branch_id = @branch_id
 INNER JOIN nbjcl.category_mst g
@@ -1531,7 +1567,7 @@ GROUP BY a.eb_id;
 --       DA_Rate     = da_rate when DA applies     daamount   = da_rate / fbasic_hr x working hours
 --       NS_Amt      = (fbasicamt + VBasic_Amt + daamount) / working hours x night hours
 --     Same rules as the migrated wage rows and the existing wages process. Reads the hours
---     of steps 1-2 and the basic of step 27b, so it must run after them.
+--     of steps 1-4 and the basic of step 27b, so it must run after them.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -1573,7 +1609,7 @@ FROM (
                SUM(dc.ns_hrs)        AS ns_hrs
         FROM nbjcl.nbjcl_wages_data_collection dc
         WHERE dc.period_id = @period_id
-          AND dc.updt_from IN ('ATT', 'NSH', 'FEST')
+          AND dc.updt_from IN ('ATT', 'NSH', 'FEST', 'STL')
         GROUP BY dc.eb_id
     ) x
     INNER JOIN (
@@ -1704,6 +1740,43 @@ FROM (
     WHERE dc.period_id = @period_id
     GROUP BY dc.eb_id
     HAVING SUM(dc.fest_hours) > 0
+) s;
+
+
+-- =====================================================================================
+-- 29a. STL amount  ->  STL_Amt                                          updt_from STLAMT
+--     Same rates as the holiday amount, x STL hours (8 per day).
+-- =====================================================================================
+INSERT INTO nbjcl.nbjcl_wages_data_collection
+(
+    eb_id,
+    period_id,
+    STL_Amt,
+    updt_from
+)
+SELECT
+    s.eb_id,
+    @period_id,
+    CASE
+        WHEN s.wk_hrs > 0 THEN ROUND((s.fb_amt + s.vb_amt + s.da_amt) / s.wk_hrs * s.stl_hrs, 2)
+        WHEN s.of_hr > 0 THEN ROUND((s.fb_rate + s.da_rate / s.of_hr) * s.stl_hrs, 2)
+        ELSE 0
+    END,
+    'STLAMT'
+FROM (
+    SELECT dc.eb_id,
+           SUM(dc.working_hours) AS wk_hrs,
+           SUM(dc.stl_days) * 8  AS stl_hrs,
+           SUM(dc.fbasicamt)     AS fb_amt,
+           SUM(dc.VBasic_Amt)    AS vb_amt,
+           SUM(dc.daamount)      AS da_amt,
+           SUM(dc.FBasic_Rate)   AS fb_rate,
+           SUM(dc.DA_Rate)       AS da_rate,
+           SUM(dc.OFBasic_HR)    AS of_hr
+    FROM nbjcl.nbjcl_wages_data_collection dc
+    WHERE dc.period_id = @period_id
+    GROUP BY dc.eb_id
+    HAVING SUM(dc.stl_days) > 0
 ) s;
 
 

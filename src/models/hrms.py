@@ -148,8 +148,8 @@ class BeamingProduction(Base):
 	active: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
 
-# Press production: one row per machine + date + shift + quality (PRESS sheet).
-# Same shape as BeamingProduction, but divisible_hrs = wk_hrs * 4 (not * 3).
+# Press production: one row per machine + fortnight end + shift + quality (PRESS sheet).
+# Same shape as BeamingProduction, but divisible_hrs can be keyed (div_hrs), default wk_hrs * 4.
 class PressProduction(Base):
 	__tablename__ = "press_production"
 	press_prod_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -164,8 +164,9 @@ class PressProduction(Base):
 		Float, Computed("round(rate * prod_qty, 2)", persisted=True), nullable=True)
 	wk_hrs: Mapped[float | None] = mapped_column(Float, nullable=True)
 	lost_hrs: Mapped[float | None] = mapped_column(Float, nullable=True)
+	div_hrs: Mapped[float | None] = mapped_column(Float, nullable=True)  # as keyed; NULL = wk_hrs * 4
 	divisible_hrs: Mapped[float | None] = mapped_column(
-		Float, Computed("wk_hrs * 4", persisted=True), nullable=True)
+		Float, Computed("ifnull(div_hrs, wk_hrs * 4)", persisted=True), nullable=True)
 	rate_per_hrs: Mapped[float | None] = mapped_column(
 		Float,
 		Computed("round(amount / nullif(divisible_hrs - ifnull(lost_hrs, 0), 0), 2)",
@@ -1022,6 +1023,16 @@ class LeaveLedgerTran(Base):
 	entitled_to_date: Mapped[Date | None] = mapped_column(Date, nullable=True)
 	no_of_leaves_entitled: Mapped[int | None] = mapped_column(Integer, nullable=True)
 	carry_forward: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+class LeaveLedgerAllocation(Base):
+	__tablename__ = "leave_ledger_allocation"
+	leave_allocation_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+	leave_ledger_id: Mapped[int] = mapped_column(Integer, nullable=False)
+	leave_transaction_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+	days_balance: Mapped[int] = mapped_column(Integer, nullable=False)
+	days_taken: Mapped[int] = mapped_column(Integer, nullable=False)
+	legacy_doc_entry: Mapped[int | None] = mapped_column(Integer, nullable=True)
+	pay_period_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 class LeaveTransactions(Base):
 	__tablename__ = "leave_transactions"

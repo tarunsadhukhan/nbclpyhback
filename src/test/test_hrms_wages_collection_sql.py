@@ -84,3 +84,23 @@ def test_attendance_incentive_counts_adjusted_hours():
     assert len(step) == 1 and len(adjust) == 1
     assert "dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST', 'STL')" in statements[step[0]]
     assert adjust[0] < step[0]
+
+
+def test_stl_is_paid_in_the_period_it_is_entered_in():
+    """Legacy pays a leave by its document's fortnight, also when its dates are earlier."""
+    step = [st for st in _statements() if "'STL'" in st.split("FROM")[0]]
+    assert len(step) == 1
+    by_period, by_date = " ".join(step[0].split()).split("UNION ALL")
+    assert "a.pay_period_id = @period_id" in by_period and "@from_date" not in by_period
+    # a leave with a period must not be paid a second time by its dates
+    assert "NOT EXISTS" in by_date and "a.pay_period_id IS NOT NULL" in by_date
+
+
+def test_stl_days_get_a_rate_and_an_amount_before_pf_gross():
+    statements = _statements()
+    tags = [st.split("FROM")[0] for st in statements]
+    amount = next(i for i, t in enumerate(tags) if "'STLAMT'" in t)
+    gross = next(i for i, t in enumerate(tags) if "'PFGROSS'" in t)
+    rate = next(i for i, t in enumerate(tags) if "'RATE'" in t)
+    assert rate < amount < gross
+    assert "IN ('ATT', 'NSH', 'FEST', 'STL')" in statements[rate]

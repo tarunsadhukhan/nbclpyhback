@@ -14,6 +14,7 @@ Endpoints (registered under /api/hrms):
     PUT  /leave_request_approve/{id}
     PUT  /leave_request_reject/{id}
     GET  /leave_ledger/{eb_no}
+    GET  /leave_available_list
     GET  /worker_by_eb_no/{eb_no}
 """
 
@@ -26,6 +27,17 @@ from sqlalchemy.sql import text
 from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
 from src.common.utils import parse_json_body
+from src.hrms.leaveBalance import (
+    get_available_leave,
+    get_fortnights,
+    get_saved_allocation,
+    get_saved_fortnight,
+    get_year_balances,
+    is_balance_controlled,
+    release_balance,
+    take_balance,
+    write_leave_days,
+)
 
 router = APIRouter()
 
@@ -144,6 +156,17 @@ def get_leave_taken_query():
     """)
 
 
+def get_controlled_leave_types_query():
+    """Paid leave types of the branch's company that have leave year openings."""
+    return text("""
+        SELECT m.leave_type_id
+        FROM hrms_leave_types_mst m
+        JOIN branch_mst b ON b.co_id = m.company_id
+        WHERE b.branch_id = :branch_id AND m.payable = 'Y' AND m.is_active = 1
+          AND EXISTS (SELECT 1 FROM leave_ledger_tran l WHERE l.leave_type_id = m.leave_type_id)
+    """)
+
+
 # ─── Helpers ────────────────────────────────────────────────────────
 
 
@@ -224,10 +247,14 @@ def leave_request_by_id(
         status = int(header.get("status") or 0)
         can_act = status in PENDING_STATUSES
 
+        controlled = is_balance_controlled(db, header.get("leave_type_id"))
+
         return {
             "data": {
                 "header": header,
                 "lines": [],
+                "leave_years": get_saved_allocation(db, leave_transaction_id) if controlled else [],
+                "pay_period": get_saved_fortnight(db, leave_transaction_id) if controlled else None,
                 "approve_button": can_act,
                 "reject_button": can_act,
             }
@@ -307,6 +334,9 @@ def leave_request_create(
             "updated_by": user_id,
             "updated_date_time": now,
         })
+        if is_balance_controlled(db, int(leave_type_id)):
+            take_balance(db, new_id, int(branch_id), int(eb_id), int(leave_type_id), leave_from_date, leave_to_date,
+                         non_working_days, body.get("pay_period_id"))
         db.commit()
 
         return {
@@ -333,7 +363,7 @@ def leave_request_edit(
         body = parse_json_body(request)
 
         existing = db.execute(
-            text("""SELECT CAST(status AS UNSIGNED) AS status
+            text("""SELECT CAST(status AS UNSIGNED) AS status, branch_id, leave_type_id
                     FROM leave_transactions WHERE leave_transaction_id = :id"""),
             {"id": leave_transaction_id},
         ).fetchone()
@@ -374,6 +404,12 @@ def leave_request_edit(
             "updated_by": user_id,
             "updated_date_time": datetime.now(),
         })
+        if is_balance_controlled(db, int(body.get("leave_type_id"))):
+            take_balance(db, leave_transaction_id, existing.branch_id, int(body.get("eb_id")),
+                         int(body.get("leave_type_id")), leave_from_date, leave_to_date,
+                         int(body.get("non_working_days") or 0), body.get("pay_period_id"))
+        elif is_balance_controlled(db, existing.leave_type_id):
+            release_balance(db, leave_transaction_id)
         db.commit()
 
         return {
@@ -395,7 +431,8 @@ def _set_status(
     action: str,
 ):
     existing = db.execute(
-        text("""SELECT CAST(status AS UNSIGNED) AS status
+        text("""SELECT CAST(status AS UNSIGNED) AS status, branch_id, eb_id, leave_type_id,
+                       leave_from_date, leave_to_date, COALESCE(non_working_days, 0) AS non_working_days
                 FROM leave_transactions WHERE leave_transaction_id = :id"""),
         {"id": leave_transaction_id},
     ).fetchone()
@@ -406,6 +443,13 @@ def _set_status(
             status_code=400,
             detail=f"Leave request has already been {action}",
         )
+
+    if new_status == STATUS_APPROVED and is_balance_controlled(db, existing.leave_type_id):
+        span = (existing.leave_from_date, existing.leave_to_date, existing.non_working_days)
+        period = get_saved_fortnight(db, leave_transaction_id)
+        take_balance(db, leave_transaction_id, existing.branch_id, existing.eb_id, existing.leave_type_id, *span,
+                     period and period["pay_period_id"])
+        write_leave_days(db, leave_transaction_id, existing.branch_id, existing.eb_id, *span)
 
     db.execute(text("""
         UPDATE leave_transactions
@@ -498,10 +542,9 @@ def leave_ledger(
     """
     Leave balance summary for an employee in the selected branch.
 
-    There is no per-employee leave entitlement (max-per-month / per-year) table
-    yet, so this returns leaves already *taken* this month / year per leave type
-    with entitlement caps left at 0. Once an entitlement source exists, populate
-    `max_leaves_per_month` / `leaves_per_year` here.
+    ledgers: leaves already taken this month / year per leave type.
+    entitlements: balance per leave year of each balance-controlled paid leave type (see leaveBalance.py), with an
+    empty `years` when the employee has none left. periods: the fortnights such a leave can be entered in. exclude_id leaves out the request being edited.
     """
     try:
         branch_id = _require_branch_id(request)
@@ -511,7 +554,7 @@ def leave_ledger(
             {"emp_code": eb_no.strip(), "branch_id": branch_id},
         ).fetchone()
         if not worker:
-            return {"data": {"ledgers": []}}
+            return {"data": {"ledgers": [], "entitlements": [], "periods": []}}
 
         rows = db.execute(get_leave_taken_query(), {
             "eb_id": int(worker.eb_id),
@@ -530,7 +573,46 @@ def leave_ledger(
             for r in rows
         ]
 
-        return {"data": {"ledgers": ledgers}}
+        exclude_id = request.query_params.get("exclude_id")
+        controlled = db.execute(get_controlled_leave_types_query(), {"branch_id": branch_id}).fetchall()
+        entitlements = [
+            {
+                "leave_type_id": int(t.leave_type_id),
+                "years": [
+                    {"leave_year": y["leave_year"], "balance": y["balance"]}
+                    for y in get_year_balances(
+                        db, int(worker.eb_id), int(t.leave_type_id), int(exclude_id) if exclude_id else None
+                    )
+                ],
+            }
+            for t in controlled
+        ]
+
+        return {
+            "data": {
+                "ledgers": ledgers,
+                "entitlements": entitlements,
+                "periods": get_fortnights(db, branch_id) if controlled else [],
+            }
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/leave_available_list")
+def leave_available_list(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Paid leave still available to each working employee of the selected branch, per leave year."""
+    try:
+        branch_id = _require_branch_id(request)
+        controlled = db.execute(get_controlled_leave_types_query(), {"branch_id": branch_id}).fetchall()
+        return {"data": get_available_leave(db, branch_id) if controlled else []}
     except HTTPException:
         raise
     except Exception as e:

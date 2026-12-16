@@ -225,8 +225,8 @@ def main() -> None:
     press = old(f"SELECT {press_cols} FROM PayOProdPress WHERE FNEDate BETWEEN %s AND %s "
                 "ORDER BY FNEDate, WShift, MachCode", from_date, to_date)
     plans["press_production"] = (
-        "branch_id, prod_date, shift, machine_id, quality_id, prod_qty, rate, wk_hrs, lost_hrs, active, client_uuid",
-        [(BRANCH_ID, r[0], r[2], mach[r[5]], qual[(r[6], "12")], r[11], r[12], r[8], r[10], 1,
+        "branch_id, prod_date, shift, machine_id, quality_id, prod_qty, rate, wk_hrs, div_hrs, lost_hrs, active, client_uuid",
+        [(BRANCH_ID, r[0], r[2], mach[r[5]], qual[(r[6], "12")], r[11], r[12], r[8], r[9], r[10], 1,
           f"PAYOPRS-{r[0]:%Y%m%d}-{r[2]}-{r[5]}") for r in missing("press_production", "prod_date")(press)])
     plans["payoprodpress"] = (f"{press_cols}, branch_id, UserID",
                               [(*r, BRANCH_ID, USER_ID) for r in missing("payoprodpress", "FNEDate")(press)])
