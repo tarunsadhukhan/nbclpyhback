@@ -1,5 +1,7 @@
 """
-Winsome "Gratuity" menu — port of the legacy Smart-Eye Winsome (WIL) gratuity forms (OMNU 40000).
+"Gratuity" menu — port of the legacy Smart-Eye gratuity forms, shared by Winsome (WIL) and NBJCL (NJB):
+both legacy systems use the same forms and table layouts, so only the company code and a few defaults
+differ (COMPANIES).
 
     page              legacy form                    tables
     tsw               FrmTSW                         PayOTSW (strike / lock-out / lock-down days per year)
@@ -13,8 +15,8 @@ Flow: TSW days -> "Gratuity STL Entry" records year-wise working days of serving
 -> "Gratuity Calculation" for a leaver starts from that STL record, appends the years up to the leaving
 date and is saved as the gratuity (the STL record turns APPROVED) -> payment request -> cheque approval.
 
-The tables are mirrored 1:1 from the legacy SQL Server (dbqueries/migrations/migrate_payowagesrate_ocp.py,
-TENANT_DB=winsome), every column NOT NULL — writes fill unset columns with legacy blanks ('' / 0 /
+The tables are mirrored 1:1 from the legacy SQL Server (winsome: migrate_payowagesrate_ocp.py, nbjcl:
+migrate_gratuity_nbjcl.py, both in dbqueries/migrations), every column NOT NULL — writes fill unset columns with legacy blanks ('' / 0 /
 1900-01-01). Like legacy, the year-wise eligibility and amounts are computed by the screen
 (nxtfront winsomeGratuity/_components/calc.ts) and stored as sent.
 """
@@ -30,12 +32,16 @@ from src.config.db import get_tenant_db
 
 router = APIRouter()
 
-# ponytail: Winsome has one legacy company/location; every legacy row carries these.
-COMP_CODE, LOCATION, UNIT_CODE = "WIL", "FACTORY", "01"
+LOCATION = "FACTORY"
+# Per legacy company: PayOTSW.UnitCode, the STL form's default "Last Worked Upto", and whether the leaving
+# date is typed on the calculation (NBJCL's employee master doesn't keep leaving dates; Winsome's does).
+COMPANIES = {
+    "WIL": {"unit": "01", "stl_cutoff": "2023-03-31", "ask_leaving_date": False},
+    "NJB": {"unit": "", "stl_cutoff": "", "ask_leaving_date": True},
+}
 PC_NAME = "VOWERP"
 BLANK_DATE = date(1900, 1, 1)  # legacy blank date
 APPROVED = "APPROVED"
-STL_CUTOFF = "2023-03-31"  # legacy STL form default "Last Worked Upto"
 DOC_TYPES = ["GENERAL", "BADLI WITH DATE OF PERMANENT", "BADLI WITHOUT DATE OF PERMANENT"]
 
 KINDS = {
@@ -54,7 +60,19 @@ NOMINEE_COLS = ("NomineeName", "PShare", "GShare", "GAmount", "Relation", "Addre
 LIST_COLS = ("DocEntry", "ECode", "EName", "Grade", "Occupation", "DoJ", "DoP", "DoL", "TEReason",
              "MaxApplicableYrs", "NoOfApplicableYrs", "WagesRate", "GratuityAmt", "FinalNetAmt", "DocStatus", "DocMode")
 
+_COMP: dict[str, str] = {}  # schema -> legacy company code
 _TYPES: dict[tuple[str, str], dict[str, str]] = {}  # (schema, table) -> {column: data_type}
+
+
+def _comp(db: Session) -> str:
+    """Legacy company code of this tenant; the migrated exit reasons carry it."""
+    schema = db.execute(text("SELECT DATABASE()")).scalar()
+    if schema not in _COMP:
+        code = db.execute(text("SELECT MIN(CompCode) FROM PayGratEReason")).scalar()
+        if code not in COMPANIES:
+            raise HTTPException(status_code=500, detail="Gratuity is not set up for this company")
+        _COMP[schema] = code
+    return _COMP[schema]
 
 
 def _types(db: Session, table: str) -> dict[str, str]:
@@ -126,7 +144,7 @@ def _user(token_data: dict) -> str:
 def _next_doc_entry(db: Session, table: str) -> int:
     # ponytail: MAX+1 under this transaction's lock, like the production port.
     return int(db.execute(text(f"SELECT COALESCE(MAX(DocEntry), 0) + 1 FROM `{table}` WHERE CompCode = :cc "
-                               "FOR UPDATE"), {"cc": COMP_CODE}).scalar())
+                               "FOR UPDATE"), {"cc": _comp(db)}).scalar())
 
 
 def _years(db: Session, y1: int, y2: int) -> list[dict]:
@@ -155,7 +173,8 @@ def _year_of(v: str) -> int:
 @router.get("/setup")
 def grat_setup(db: Session = Depends(get_tenant_db), token_data: dict = Depends(get_current_user_with_refresh)):
     reasons = [r[0] for r in db.execute(text("SELECT ExitReason FROM PayGratEReason ORDER BY SLNo")).fetchall()]
-    return {"data": {"exit_reasons": reasons, "doc_types": DOC_TYPES}}
+    return {"data": {"exit_reasons": reasons, "doc_types": DOC_TYPES,
+                     "ask_leaving_date": COMPANIES[_comp(db)]["ask_leaving_date"]}}
 
 
 @router.get("/years")
@@ -171,7 +190,7 @@ def grat_years(request: Request, db: Session = Depends(get_tenant_db),
 @router.get("/tsw")
 def tsw_list(db: Session = Depends(get_tenant_db), token_data: dict = Depends(get_current_user_with_refresh)):
     rows = db.execute(text("SELECT * FROM PayOTSW WHERE CompCode = :cc ORDER BY TYear, FromDate"),
-                      {"cc": COMP_CODE}).fetchall()
+                      {"cc": _comp(db)}).fetchall()
     return {"data": [_out(r) for r in rows]}
 
 
@@ -204,9 +223,9 @@ def tsw_save(body: dict, db: Session = Depends(get_tenant_db),
         rows.append(row)
     user = _user(token_data)
     db.execute(text("DELETE FROM PayOTSW WHERE CompCode = :cc AND UnitCode = :u AND Approved <> 'Y'"),
-               {"cc": COMP_CODE, "u": UNIT_CODE})
+               {"cc": _comp(db), "u": COMPANIES[_comp(db)]["unit"]})
     for row in rows:
-        _insert(db, "PayOTSW", row | {"CompCode": COMP_CODE, "Location": LOCATION, "UnitCode": UNIT_CODE,
+        _insert(db, "PayOTSW", row | {"CompCode": _comp(db), "Location": LOCATION, "UnitCode": COMPANIES[_comp(db)]["unit"],
                                       "Approved": "N", "CreatedDate": datetime.now(), "PCName": PC_NAME,
                                       "UserID": user, "Transferred": "N"})
     db.commit()
@@ -232,7 +251,7 @@ def voucher_list(request: Request, db: Session = Depends(get_tenant_db),
                                       MIN(DocMode) AS DocMode, MIN(MillSLNo) AS MillSLNo
                                FROM `{VOUCHER}` WHERE {where}
                                GROUP BY DocEntry ORDER BY DocEntry DESC LIMIT 500"""),
-                      {"cc": COMP_CODE, "s": f"%{search}%"}).fetchall()
+                      {"cc": _comp(db), "s": f"%{search}%"}).fetchall()
     return {"data": [_out(r) for r in rows]}
 
 
@@ -251,7 +270,7 @@ def voucher_emp_search(request: Request, db: Session = Depends(get_tenant_db),
 def voucher_doc(doc_entry: int, db: Session = Depends(get_tenant_db),
                 token_data: dict = Depends(get_current_user_with_refresh)):
     rows = [_out(r) for r in db.execute(text(f"SELECT * FROM `{VOUCHER}` WHERE CompCode = :cc AND DocEntry = :de "
-                                             "ORDER BY LineID"), {"cc": COMP_CODE, "de": doc_entry}).fetchall()]
+                                             "ORDER BY LineID"), {"cc": _comp(db), "de": doc_entry}).fetchall()]
     if not rows:
         raise HTTPException(status_code=404, detail="Payment request not found")
     h = rows[0]
@@ -283,7 +302,7 @@ def voucher_save(body: dict, db: Session = Depends(get_tenant_db),
     doc_entry = int(raw_de) if raw_de not in (None, "", 0, "0") else 0
     if doc_entry:
         cur = db.execute(text(f"SELECT ECode, DocMode FROM `{VOUCHER}` WHERE CompCode = :cc AND DocEntry = :de "
-                              "FOR UPDATE"), {"cc": COMP_CODE, "de": doc_entry}).fetchall()
+                              "FOR UPDATE"), {"cc": _comp(db), "de": doc_entry}).fetchall()
         if not cur or cur[0].ECode != ecode:
             raise HTTPException(status_code=404, detail="Payment request not found")
         if any(r.DocMode == APPROVED for r in cur):
@@ -291,7 +310,7 @@ def voucher_save(body: dict, db: Session = Depends(get_tenant_db),
         if total != round(g_amt, 2):  # legacy btnUpdate_Click
             raise HTTPException(status_code=400, detail=f"Total {total:.2f} and gratuity amount {g_amt:.2f} differ")
         db.execute(text(f"DELETE FROM `{VOUCHER}` WHERE CompCode = :cc AND DocEntry = :de"),
-                   {"cc": COMP_CODE, "de": doc_entry})
+                   {"cc": _comp(db), "de": doc_entry})
     else:
         if db.execute(text(f"SELECT 1 FROM `{VOUCHER}` WHERE ECode = :e"), {"e": ecode}).first():
             raise HTTPException(status_code=400, detail=f"Payment of {ecode} is already requested")
@@ -300,7 +319,7 @@ def voucher_save(body: dict, db: Session = Depends(get_tenant_db),
     user, now = _user(token_data), datetime.now()
     for i, ln in enumerate(lines, start=1):
         _insert(db, VOUCHER, {c: ln.get(c) for c in V_LINE_COLS} | {
-            "CompCode": COMP_CODE, "Location": LOCATION, "DocEntry": doc_entry, "DocDate": doc_date,
+            "CompCode": _comp(db), "Location": LOCATION, "DocEntry": doc_entry, "DocDate": doc_date,
             "DocStatus": "OPEN", "DocMode": "DRAFT", "BaseDocEntry": doc_entry, "ECode": ecode, "EName": ename,
             "GratAmount": g_amt, "LineID": i, "Nominee": "Y" if h.get("Nominee") in ("Y", True) else "N",
             "MillSLNo": h.get("MillSLNo"), "CreatedDate": now, "UserID": user, "PCName": PC_NAME,
@@ -321,7 +340,7 @@ def voucher_approve(body: dict, db: Session = Depends(get_tenant_db),
         raise HTTPException(status_code=400, detail="Select a payment request")
     have = {int(r[0]): r[1] for r in db.execute(text(
         f"SELECT LineID, DocMode FROM `{VOUCHER}` WHERE CompCode = :cc AND DocEntry = :de FOR UPDATE"),
-        {"cc": COMP_CODE, "de": doc_entry}).fetchall()}
+        {"cc": _comp(db), "de": doc_entry}).fetchall()}
     if not have:
         raise HTTPException(status_code=404, detail="Payment request not found")
     if APPROVED in have.values():
@@ -343,7 +362,7 @@ def voucher_approve(body: dict, db: Session = Depends(get_tenant_db),
                                    UpdateDate = :now, UpdatedUserId = :u, UpdatedPCName = :pc
                             WHERE CompCode = :cc AND DocEntry = :de AND LineID = :l"""),
                    {"no": no, "d": cdate, "now": datetime.now(), "u": _user(token_data), "pc": PC_NAME,
-                    "cc": COMP_CODE, "de": doc_entry, "l": line_id})
+                    "cc": _comp(db), "de": doc_entry, "l": line_id})
     db.commit()
     return {"message": f"Payment request {doc_entry} approved"}
 
@@ -359,7 +378,7 @@ def grat_list(kind: str, request: Request, db: Session = Depends(get_tenant_db),
     search = (q.get("search") or "").strip()
     page, limit = max(int(q.get("page") or 1), 1), min(max(int(q.get("limit") or 25), 1), 500)
     where = "CompCode = :cc" + (" AND (ECode LIKE :s OR EName LIKE :s)" if search else "")
-    p = {"cc": COMP_CODE, "s": f"%{search}%", "lim": limit, "off": (page - 1) * limit}
+    p = {"cc": _comp(db), "s": f"%{search}%", "lim": limit, "off": (page - 1) * limit}
     total = db.execute(text(f"SELECT COUNT(*) FROM `{t}` WHERE {where}"), p).scalar()
     rows = db.execute(text(f"SELECT {', '.join(LIST_COLS)} FROM `{t}` WHERE {where} "
                            "ORDER BY DocEntry DESC LIMIT :lim OFFSET :off"), p).fetchall()
@@ -370,13 +389,15 @@ def grat_list(kind: str, request: Request, db: Session = Depends(get_tenant_db),
 def grat_emp_search(kind: str, request: Request, db: Session = Depends(get_tenant_db),
                     token_data: dict = Depends(get_current_user_with_refresh)):
     """Legacy TBLF5 EmpDetails: STL lists employees with no STL/gratuity yet; Calculation lists leavers
-    (LeavingDate > DoJ) with no gratuity yet."""
+    (LeavingDate > DoJ) with no gratuity yet — everyone without one where the leaving date is typed."""
     _kind(kind)
     s = f"{(request.query_params.get('q') or '').strip()}%"
     if kind == "stl":
         cond = "ECode NOT IN (SELECT ECode FROM PayGratOSTL UNION SELECT ECode FROM PayGratOGratuity)"
     else:
-        cond = "LeavingDate > DoJ AND ECode NOT IN (SELECT ECode FROM PayGratOGratuity)"
+        cond = "ECode NOT IN (SELECT ECode FROM PayGratOGratuity)"
+        if not COMPANIES[_comp(db)]["ask_leaving_date"]:
+            cond += " AND LeavingDate > DoJ"
     rows = db.execute(text(f"""SELECT ECode, EName, DeptName, DoJ, LeavingDate,
                                       ECode IN (SELECT ECode FROM PayGratOSTL) AS has_stl
                                FROM PayOEMP WHERE ECode <> '' AND {cond} AND (ECode LIKE :s OR EName LIKE :s)
@@ -387,13 +408,15 @@ def grat_emp_search(kind: str, request: Request, db: Session = Depends(get_tenan
 def _load(db: Session, kind: str, doc_entry: int) -> dict:
     k = _kind(kind)
     head = db.execute(text(f"SELECT * FROM `{k['master']}` WHERE CompCode = :cc AND DocEntry = :de"),
-                      {"cc": COMP_CODE, "de": doc_entry}).first()
+                      {"cc": _comp(db), "de": doc_entry}).first()
     if not head:
         raise HTTPException(status_code=404, detail="Document not found")
     header = _out(head)
+    if header.get("Advance"):  # one box on the form; older NJB documents filled only this column
+        header["AdvanceAgainstGrat"] = header["Advance"]
     lines = [_out(r) for r in db.execute(text(
         f"SELECT * FROM `{k['lines']}` WHERE CompCode = :cc AND DocEntry = :de AND ECode = :e ORDER BY GYear"),
-        {"cc": COMP_CODE, "de": doc_entry, "e": header["ECode"]}).fetchall()]
+        {"cc": _comp(db), "de": doc_entry, "e": header["ECode"]}).fetchall()]
     nominees = [_out(r) for r in db.execute(text(
         f"SELECT * FROM `{NOMINEES}` WHERE ECode = :e ORDER BY LineId"), {"e": header["ECode"]}).fetchall()]
     return {"header": header, "lines": lines, "nominees": nominees}
@@ -407,22 +430,32 @@ def grat_doc(kind: str, doc_entry: int, db: Session = Depends(get_tenant_db),
 
 @router.get("/{kind}/new/{ecode}")
 def grat_new(kind: str, ecode: str, db: Session = Depends(get_tenant_db),
-             token_data: dict = Depends(get_current_user_with_refresh)):
+             token_data: dict = Depends(get_current_user_with_refresh), dol: str = ""):
     """A new document prefilled for one employee (legacy GetEmpDetails / GetDocDetails1).
-    Calculation of an employee with an STL record starts from it and appends the years after it."""
+    Calculation of an employee with an STL record starts from it and appends the years after it.
+    dol: leaving date typed by the user, for companies whose employee master has none."""
     _kind(kind)
+    co = COMPANIES[_comp(db)]
     emp = db.execute(text("SELECT * FROM PayOEMP WHERE ECode = :e"), {"e": ecode}).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
     if db.execute(text("SELECT 1 FROM PayGratOGratuity WHERE ECode = :e"), {"e": ecode}).first():
         raise HTTPException(status_code=400, detail=f"Gratuity of {ecode} is already calculated")
     e = _out(emp)
+    if kind == "calc" and co["ask_leaving_date"]:
+        if dol:
+            _year_of(dol)  # 400 on an invalid date
+            e["LeavingDate"] = dol[:10]
+        if not e.get("LeavingDate"):
+            raise HTTPException(status_code=400, detail="Enter the date of cessation first")
+        if e["LeavingDate"] <= (e.get("DoJ") or ""):
+            raise HTTPException(status_code=400, detail="Date of cessation must be after the date of joining")
     reasons = [r[0] for r in db.execute(text("SELECT ExitReason FROM PayGratEReason ORDER BY SLNo")).fetchall()]
     header = {
         "ECode": e["ECode"], "EName": e["EName"], "Grade": e.get("Grade") or "", "DeptCode": e.get("DeptCode") or "",
         "DeptName": e.get("DeptName") or "", "Designation": e.get("Designation") or "",
         "Occupation": e.get("Designation") or "", "DoB": e.get("DoB") or "", "DoJ": e.get("DoJ") or "",
-        "DoP": e.get("DoP") or "", "DoL": e.get("LeavingDate") or "" if kind == "calc" else STL_CUTOFF,
+        "DoP": e.get("DoP") or "", "DoL": e.get("LeavingDate") or "" if kind == "calc" else co["stl_cutoff"],
         "DocType": "GENERAL" if kind == "calc" else "", "LotNo": "01" if kind == "calc" else "",
         "TEReason": (reasons[0] if kind == "calc" else reasons[-1]) if reasons else "",
         "FiveYear240Validation": "Y", "DocStatus": "OPEN", "DocMode": "DRAFT", "EligiblityStartingYear": 0,
@@ -472,7 +505,7 @@ def grat_save(kind: str, body: dict, db: Session = Depends(get_tenant_db),
     if doc_entry:
         cur = db.execute(text(f"SELECT ECode, DocMode, CreateDate, PCName, UserID FROM `{master}` "
                               "WHERE CompCode = :cc AND DocEntry = :de FOR UPDATE"),
-                         {"cc": COMP_CODE, "de": doc_entry}).first()
+                         {"cc": _comp(db), "de": doc_entry}).first()
         if not cur or cur.ECode != ecode:
             raise HTTPException(status_code=404, detail="Document not found")
         if cur.DocMode == APPROVED:
@@ -495,13 +528,13 @@ def grat_save(kind: str, body: dict, db: Session = Depends(get_tenant_db),
     # Legacy SaveData: WagesRate = avg rate per day; "Advance" and "AdvanceAgainstGrat" are the same box.
     row["WagesRate"] = row.get("AvgRatePerDay")
     row["Advance"] = row.get("AdvanceAgainstGrat")
-    row |= {"CompCode": COMP_CODE, "Location": LOCATION, "FrmName": k["frm"]}
+    row |= {"CompCode": _comp(db), "Location": LOCATION, "FrmName": k["frm"]}
     if doc_entry:
         row |= {"DocEntry": doc_entry, "CreateDate": cur.CreateDate, "PCName": cur.PCName, "UserID": cur.UserID,
                 "UpdateDate": now, "UpdatePCName": PC_NAME, "UpdateUserID": user}
-        for t in (master, line_t):
-            db.execute(text(f"DELETE FROM `{t}` WHERE CompCode = :cc AND DocEntry = :de"),
-                       {"cc": COMP_CODE, "de": doc_entry})
+        for t in (master, line_t):  # by ECode too: legacy left lines of other employees under some DocEntries
+            db.execute(text(f"DELETE FROM `{t}` WHERE CompCode = :cc AND DocEntry = :de AND ECode = :e"),
+                       {"cc": _comp(db), "de": doc_entry, "e": ecode})
     else:
         doc_entry = _next_doc_entry(db, master)
         row |= {"DocEntry": doc_entry, "CreateDate": now, "PCName": PC_NAME, "UserID": user,
@@ -514,7 +547,7 @@ def grat_save(kind: str, body: dict, db: Session = Depends(get_tenant_db),
             line["Settled"] = "0"  # legacy grid defaults
         if not line.get("LineStatus"):
             line["LineStatus"] = "0"
-        _insert(db, line_t, line | {"CompCode": COMP_CODE, "Location": LOCATION, "DocEntry": doc_entry,
+        _insert(db, line_t, line | {"CompCode": _comp(db), "Location": LOCATION, "DocEntry": doc_entry,
                                     "ECode": ecode, "LineId": i})
 
     # Nominees are keyed by employee (legacy reads them back by ECode).
@@ -522,7 +555,7 @@ def grat_save(kind: str, body: dict, db: Session = Depends(get_tenant_db),
     for i, n in enumerate((n for n in raw_noms if isinstance(n, dict) and str(n.get("NomineeName") or "").strip()),
                           start=1):
         _insert(db, NOMINEES, {c: n.get(c) for c in NOMINEE_COLS} | {
-            "CompCode": COMP_CODE, "Location": LOCATION, "DocEntry": doc_entry, "ECode": ecode, "LineId": i,
+            "CompCode": _comp(db), "Location": LOCATION, "DocEntry": doc_entry, "ECode": ecode, "LineId": i,
             "UserID": user, "PCName": PC_NAME, "CreatedDate": now})
 
     if kind == "calc":  # legacy: the STL record is closed once the gratuity is calculated

@@ -1,5 +1,5 @@
 """
-Live check of the Winsome gratuity endpoints against the winsome tenant DB (needs env/database.env).
+Live check of the gratuity endpoints against the winsome and nbjcl tenant DBs (needs env/database.env).
 Writes run inside one transaction that is rolled back — nothing is kept.
 
     python -m pytest src/test/test_winsome_gratuity.py -q
@@ -22,18 +22,27 @@ def _req(**q) -> Request:
     return Request({"type": "http", "method": "GET", "path": "/", "query_string": qs, "headers": []})
 
 
-@pytest.fixture()
-def db():
+def _session(tenant):
     try:
-        engine = get_tenant_engine("winsome")
+        engine = get_tenant_engine(tenant)
         s = sessionmaker(bind=engine)()
         s.execute(text("SELECT 1 FROM PayGratOSTL LIMIT 1"))
     except Exception as e:  # no DB access here
-        pytest.skip(f"winsome DB not reachable: {e}")
+        pytest.skip(f"{tenant} DB not reachable: {e}")
     s.commit = s.flush  # keep every write inside the test transaction
     yield s
     s.rollback()
     s.close()
+
+
+@pytest.fixture()
+def db():
+    yield from _session("winsome")
+
+
+@pytest.fixture()
+def njb():
+    yield from _session("nbjcl")
 
 
 def test_reads(db):
@@ -113,3 +122,53 @@ def test_tsw_round_trip(db):
     g.tsw_save({"rows": rows}, db, TOKEN)
     after = g.tsw_list(db, TOKEN)["data"]
     assert len(after) == n and any(r["Total"] == 7 for r in after)
+
+
+# ─── NBJCL (NJB): same forms, leaving date typed on the calculation ───────
+
+
+def test_njb_setup_and_tsw(njb):
+    assert g.grat_setup(njb, TOKEN)["data"]["ask_leaving_date"] is True
+    rows = g.tsw_list(njb, TOKEN)["data"]
+    assert rows and {r["CompCode"] for r in rows} == {"NJB"}
+    g.tsw_save({"rows": rows}, njb, TOKEN)
+    assert len(g.tsw_list(njb, TOKEN)["data"]) == len(rows)  # replaced, not doubled
+
+
+def test_njb_calc_needs_leaving_date_and_closes_stl(njb):
+    ecode = njb.execute(text("""SELECT s.ECode FROM PayGratOSTL s JOIN PayOEMP e ON e.ECode = s.ECode
+                                WHERE e.LeavingDate <= e.DoJ AND s.ECode NOT IN (SELECT ECode FROM PayGratOGratuity)
+                                LIMIT 1""")).scalar()
+    for dol in ("", "1950-01-01", "xx"):
+        with pytest.raises(HTTPException) as e:
+            g.grat_new("calc", ecode, njb, TOKEN, dol=dol)
+        assert e.value.status_code == 400
+    doc = g.grat_new("calc", ecode, njb, TOKEN, dol="2026-12-15")["data"]
+    assert doc["header"]["DoL"] == "2026-12-15" and doc["lines"][-1]["GYear"] == 2026
+    g.grat_save("calc", doc, njb, TOKEN)
+    assert njb.execute(text("SELECT DocMode FROM PayGratOSTL WHERE ECode = :e"), {"e": ecode}).scalar() == "APPROVED"
+
+
+def test_njb_old_advance_is_kept_on_edit(njb):
+    row = njb.execute(text("""SELECT DocEntry, Advance FROM PayGratOGratuity WHERE Advance > 0 AND AdvanceAgainstGrat = 0
+                              AND ECode NOT IN (SELECT ECode FROM PayGrat_Voucher)
+                              AND DocEntry IN (SELECT DocEntry FROM PayGratGratuity1) LIMIT 1""")).first()
+    doc = g.grat_doc("calc", int(row[0]), njb, TOKEN)["data"]
+    assert doc["header"]["AdvanceAgainstGrat"] == float(row[1])
+    g.grat_save("calc", doc, njb, TOKEN)
+    assert g.grat_doc("calc", int(row[0]), njb, TOKEN)["data"]["header"]["Advance"] == float(row[1])
+
+
+def test_njb_edit_keeps_other_employees_lines(njb):
+    """Legacy left lines of other employees under some DocEntries; saving a document must not delete them."""
+    row = njb.execute(text("""SELECT h.DocEntry, h.ECode FROM PayGratOGratuity h
+                              JOIN PayGratGratuity1 l ON l.DocEntry = h.DocEntry
+                              WHERE h.ECode NOT IN (SELECT ECode FROM PayGrat_Voucher)
+                              GROUP BY h.DocEntry, h.ECode
+                              HAVING SUM(l.ECode <> h.ECode) > 0 AND SUM(l.ECode = h.ECode) > 0 LIMIT 1""")).first()
+    if not row:
+        pytest.skip("no shared DocEntry")
+    n = text("SELECT COUNT(*) FROM PayGratGratuity1")
+    before = njb.execute(n).scalar()
+    g.grat_save("calc", g.grat_doc("calc", int(row[0]), njb, TOKEN)["data"], njb, TOKEN)
+    assert njb.execute(n).scalar() == before
