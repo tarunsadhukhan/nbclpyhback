@@ -17,23 +17,33 @@ Endpoints (registered under /api/hrms):
     PUT  /daily_attendance_edit/{daily_atten_id}
     PUT  /daily_attendance_approve/{daily_atten_id}
     PUT  /daily_attendance_reject/{daily_atten_id}
+    POST /daily_attendance_modify_verify
+    PUT  /daily_attendance_modify/{daily_atten_id}
     GET  /attendance_create_setup
     GET  /attendance_machines_by_designation
+    GET  /attendance_open_close_status
+    POST /attendance_open_close
 """
 
+import hmac
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
-from src.authorization.utils import get_current_user_with_refresh
+from src.authorization.utils import (
+    get_current_user_with_refresh,
+    get_password_hash,
+    verify_password,
+)
 from src.config.db import get_tenant_db
-from src.common.utils import parse_json_body
+from src.common.utils import now_ist, parse_json_body
 
 router = APIRouter()
 
 # Status workflow IDs (kept in sync with the frontend STATUS_LABELS map).
+STATUS_OPEN = 1
 STATUS_PENDING_APPROVAL = 20
 STATUS_APPROVED = 3
 STATUS_REJECTED = 4
@@ -43,6 +53,19 @@ LOCKED_STATUSES = (STATUS_APPROVED, STATUS_REJECTED)
 
 
 # ─── SQL Queries ────────────────────────────────────────────────────
+
+
+# entry_time in IST. Live face punches from the mobile app store entry_time =
+# NOW() of this UTC database, so it equals created_date_time; those get +5:30.
+# Offline replays keep the phone's local (IST) clock and manual / portal rows
+# hold the typed IST time, so they stay as stored. A portal edit saves the IST
+# time it showed, which then no longer matches created_date_time, so it is not
+# shifted twice. Same rule as the Attendance Checklist (mobileapp
+# /attendance-report, attendance_time_ist).
+ENTRY_TIME_IST_SQL = """CASE WHEN da.attendance_source = 'F'
+                  AND ABS(TIMESTAMPDIFF(SECOND, da.created_date_time, da.entry_time)) <= 300
+                 THEN da.entry_time + INTERVAL 330 MINUTE
+                 ELSE da.entry_time END"""
 
 
 # FROM + WHERE shared by the list and its COUNT — the branch holds ~300k rows on
@@ -95,8 +118,10 @@ def get_daily_attendance_list_query():
             COALESCE(da.spell_hours, 0)                      AS spell_hours,
             COALESCE(da.working_hours, 0)                    AS working_hours,
             COALESCE(da.idle_hours, 0)                       AS idle_hours,
-            TIME(da.entry_time)                              AS entry_time,
-            TIME(da.exit_time)                               AS exit_time,
+            -- 'HH:MM:SS' text: TIME() comes back as a timedelta, which JSON-encodes
+            -- as a duration ('PT17H26M15S') that <input type="time"> can't show.
+            TIME_FORMAT(""" + ENTRY_TIME_IST_SQL + """, '%H:%i:%s')  AS entry_time,
+            TIME_FORMAT(da.exit_time, '%H:%i:%s')           AS exit_time,
             CAST(da.status_id AS UNSIGNED)                   AS status_id
 """ + _ATTENDANCE_LIST_FROM_WHERE + """
         ORDER BY da.attendance_date DESC, da.daily_atten_id DESC
@@ -128,8 +153,10 @@ def get_daily_attendance_by_id_query():
             COALESCE(des.desig, '')                          AS worked_designation,
             da.working_hours,
             da.idle_hours,
-            TIME(da.entry_time)                              AS entry_time,
-            TIME(da.exit_time)                               AS exit_time,
+            -- 'HH:MM:SS' text: TIME() comes back as a timedelta, which JSON-encodes
+            -- as a duration ('PT17H26M15S') that <input type="time"> can't show.
+            TIME_FORMAT(""" + ENTRY_TIME_IST_SQL + """, '%H:%i:%s')  AS entry_time,
+            TIME_FORMAT(da.exit_time, '%H:%i:%s')           AS exit_time,
             da.remarks,
             da.geo_location,
             CAST(da.status_id AS UNSIGNED)                   AS status_id
@@ -222,26 +249,40 @@ def _combine_datetime(att_date, time_str):
 
 
 def _sync_machines(db: Session, daily_atten_id: int, eb_id: int, branch_id: int, machine_ids,
-                   spell_id=None, attendance_date=None, designation_id=None):
+                   spell_id=None, attendance_date=None, designation_id=None,
+                   updated_by=None):
     """Deactivate existing machine rows, then insert the supplied selection.
 
     attendace_date (sic) and designation_id are denormalised copies of the
     header — the man-machine deployment report filters/groups on them directly
     instead of joining back to daily_attendance.
+
+    updated_by (a user_mst.user_id) is stamped, with the time, on the rows this
+    call closes and adds; without it closed rows are left as they were.
     """
-    db.execute(
-        text("UPDATE daily_ebmc_attendance SET is_active = 0 WHERE daily_atten_id = :id"),
-        {"id": daily_atten_id},
-    )
+    # Modify (updated_by given) stamps IST like the rest of the app; the older
+    # create/edit path keeps server time as before.
+    now = now_ist() if updated_by is not None else datetime.now()
+    if updated_by is None:
+        db.execute(
+            text("UPDATE daily_ebmc_attendance SET is_active = 0 WHERE daily_atten_id = :id"),
+            {"id": daily_atten_id},
+        )
+    else:
+        db.execute(text("""
+            UPDATE daily_ebmc_attendance
+            SET is_active = 0, updated_by = :updated_by, updated_date_time = :now
+            WHERE daily_atten_id = :id AND is_active = 1
+        """), {"id": daily_atten_id, "updated_by": updated_by, "now": now})
     for mc_id in machine_ids or []:
         if mc_id in (None, ""):
             continue
         db.execute(text("""
             INSERT INTO daily_ebmc_attendance
                 (daily_atten_id, eb_id, mc_id, branch_id, spell_id, attendace_date,
-                 designation_id, is_active, updated_date_time)
+                 designation_id, is_active, updated_date_time, updated_by)
             VALUES (:daily_atten_id, :eb_id, :mc_id, :branch_id, :spell_id, :attendace_date,
-                    :designation_id, 1, :now)
+                    :designation_id, 1, :now, :updated_by)
         """), {
             "daily_atten_id": daily_atten_id,
             "eb_id": eb_id,
@@ -250,7 +291,8 @@ def _sync_machines(db: Session, daily_atten_id: int, eb_id: int, branch_id: int,
             "spell_id": spell_id,
             "attendace_date": attendance_date,
             "designation_id": designation_id,
-            "now": datetime.now(),
+            "now": now,
+            "updated_by": updated_by,
         })
 
 
@@ -292,9 +334,96 @@ def _validate_attendance_payload(body: dict):
     if working_hours <= 0:
         raise HTTPException(status_code=400, detail="Working hours must be greater than 0")
     if idle_hours < 0:
-        raise HTTPException(status_code=400, detail="Idle hours cannot be negative")
+        raise HTTPException(status_code=400, detail="Gate pass hours cannot be negative")
     if idle_hours > working_hours:
-        raise HTTPException(status_code=400, detail="Idle hours cannot exceed working hours")
+        raise HTTPException(status_code=400, detail="Gate pass hours cannot exceed working hours")
+
+
+def _verify_clear_approve(db: Session, token_data: dict, password) -> None:
+    """The logged-in user must hold an active clear_approve row whose bcrypt
+    password matches. Raises 403 otherwise (same message for every failure so
+    the popup does not reveal which users are authorised)."""
+    user_id = (token_data or {}).get("user_id")
+    if not password or not user_id:
+        raise HTTPException(status_code=403, detail="Invalid password")
+    row = db.execute(
+        text("""SELECT clear_approve_id, password FROM clear_approve
+                WHERE user_id = :user_id AND active = 1 LIMIT 1"""),
+        {"user_id": int(user_id)},
+    ).fetchone()
+    stored = str(row.password or "") if row else ""
+    if stored.startswith("$2"):
+        try:
+            ok = verify_password(str(password), stored)
+        except (ValueError, TypeError):
+            ok = False
+    else:
+        # A row typed straight into the table holds plain text: accept it once
+        # and store the bcrypt hash in its place (the caller commits).
+        ok = bool(stored) and hmac.compare_digest(stored, str(password))
+        if ok:
+            db.execute(
+                text("UPDATE clear_approve SET password = :pw WHERE clear_approve_id = :id"),
+                {"pw": get_password_hash(str(password)), "id": row.clear_approve_id},
+            )
+    if not ok:
+        raise HTTPException(status_code=403, detail="Invalid password")
+
+
+def _validate_dept_designation_machines(db: Session, branch_id: int, sub_dept_id,
+                                        designation_id, machine_ids) -> list[int]:
+    """Department must belong to the branch, designation to the department's
+    dept (same rule as the designation dropdown), and every machine must be
+    linked to the designation in mech_occu_link. Returns the clean machine ids."""
+    if not sub_dept_id:
+        raise HTTPException(status_code=400, detail="Department is required")
+    if not designation_id:
+        raise HTTPException(status_code=400, detail="Designation is required")
+    dept = db.execute(text("""
+        SELECT sd.dept_id
+        FROM sub_dept_mst sd
+        JOIN dept_mst d ON d.dept_id = sd.dept_id
+        WHERE sd.sub_dept_id = :sub_dept_id AND d.branch_id = :branch_id
+        LIMIT 1
+    """), {"sub_dept_id": int(sub_dept_id), "branch_id": int(branch_id)}).fetchone()
+    if not dept:
+        raise HTTPException(status_code=400, detail="Invalid department for this branch")
+    desig = db.execute(text("""
+        SELECT 1 FROM designation_mst
+        WHERE designation_id = :designation_id AND dept_id = :dept_id AND active = 1
+        LIMIT 1
+    """), {"designation_id": int(designation_id), "dept_id": dept.dept_id}).fetchone()
+    if not desig:
+        raise HTTPException(
+            status_code=400,
+            detail="Designation does not belong to the selected department",
+        )
+
+    ids = []
+    for mc in machine_ids or []:
+        if mc in (None, ""):
+            continue
+        try:
+            mc = int(mc)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"Invalid machine id: {mc}")
+        if mc not in ids:
+            ids.append(mc)
+    if ids:
+        allowed = {
+            r.mc_id for r in db.execute(
+                get_machines_by_designation_branch_query(),
+                {"designation_id": int(designation_id)},
+            ).fetchall()
+        }
+        bad = [m for m in ids if m not in allowed]
+        if bad:
+            raise HTTPException(
+                status_code=400,
+                detail="Machine(s) not valid for the selected designation: "
+                       + ", ".join(str(b) for b in bad),
+            )
+    return ids
 
 
 def _check_spell_hours_cap(db: Session, eb_id, attendance_date, spell_id,
@@ -493,14 +622,16 @@ def daily_attendance_create(
                  attendance_mark, is_active, branch_id, spell_id, spell_hours,
                  worked_department_id, worked_designation_id, status_id,
                  working_hours, idle_hours, remarks, geo_location,
-                 entry_time, exit_time, update_date_time)
+                 entry_time, exit_time, update_date_time, created_by)
             VALUES
                 (:eb_id, :attendance_date, :attendance_source, :attendance_type,
                  :attendance_mark, 1, :branch_id, :spell_id, :spell_hours,
                  :worked_department_id, :worked_designation_id, :status_id,
                  :working_hours, :idle_hours, :remarks, :geo_location,
-                 :entry_time, :exit_time, :now)
+                 :entry_time, :exit_time, :now, :created_by)
         """), {
+            # Portal user (user_mst) — shown as USER NAME on the Attendance Checklist.
+            "created_by": (token_data or {}).get("user_id"),
             "eb_id": int(eb_id),
             "attendance_date": attendance_date,
             "attendance_source": body.get("attendance_source") or "M",
@@ -593,10 +724,12 @@ def daily_attendance_edit(
                 remarks               = :remarks,
                 entry_time            = :entry_time,
                 exit_time             = :exit_time,
-                update_date_time      = :now
+                update_date_time      = :now,
+                updated_by            = :updated_by
             WHERE daily_atten_id = :id
         """), {
             "id": daily_atten_id,
+            "updated_by": (token_data or {}).get("user_id"),
             "attendance_type": body.get("attendance_type") or "R",
             "attendance_mark": body.get("attendance_mark") or "P",
             "attendance_source": body.get("attendance_source") or "M",
@@ -679,6 +812,129 @@ def daily_attendance_reject(
         _set_status(db, daily_atten_id, STATUS_REJECTED, "processed")
         return {"message": "Attendance rejected", "daily_atten_id": daily_atten_id}
     except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ─── Modify an APPROVED record (clear_approve password) ─────────────
+#
+# Approved attendance is locked for the normal edit. A user listed in
+# clear_approve can unlock it with their clear-approve password and change only
+# attendance type, gate pass (idle) hours, department, designation, machines and
+# remarks. The record stays Approved. The password is checked again on save, so
+# the verify call only drives the popup and grants nothing by itself.
+
+MODIFIABLE_ATTENDANCE_TYPES = ("R", "O", "C")
+
+
+@router.post("/daily_attendance_modify_verify")
+def daily_attendance_modify_verify(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Check the logged-in user's clear-approve password (Modify popup)."""
+    try:
+        body = parse_json_body(request)
+        _verify_clear_approve(db, token_data, body.get("password"))
+        db.commit()  # keeps a plain-text password upgraded to its hash
+        return {"data": {"verified": True}}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.put("/daily_attendance_modify/{daily_atten_id}")
+def daily_attendance_modify(
+    daily_atten_id: int,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Modify the allowed fields of an approved attendance record."""
+    try:
+        body = parse_json_body(request)
+        _verify_clear_approve(db, token_data, body.get("password"))
+        modified_by = int(token_data["user_id"])
+
+        existing = db.execute(
+            text("""SELECT eb_id, branch_id, attendance_date, spell_id, spell_hours,
+                           working_hours, CAST(status_id AS UNSIGNED) AS status_id
+                    FROM daily_attendance
+                    WHERE daily_atten_id = :id AND is_active = 1"""),
+            {"id": daily_atten_id},
+        ).fetchone()
+        if not existing:
+            raise HTTPException(status_code=404, detail="Attendance record not found")
+        if int(existing.status_id or 0) != STATUS_APPROVED:
+            raise HTTPException(
+                status_code=400,
+                detail="Only an approved attendance record can be modified here",
+            )
+
+        attendance_type = str(body.get("attendance_type") or "").strip().upper()
+        if attendance_type not in MODIFIABLE_ATTENDANCE_TYPES:
+            raise HTTPException(status_code=400, detail="Invalid attendance type")
+
+        try:
+            idle_hours = float(body.get("idle_hours") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid gate pass hours")
+        _validate_attendance_payload({
+            "working_hours": existing.working_hours,
+            "idle_hours": idle_hours,
+        })
+
+        sub_dept_id = body.get("worked_department_id")
+        designation_id = body.get("worked_designation_id")
+        machine_ids = _validate_dept_designation_machines(
+            db, int(existing.branch_id), sub_dept_id, designation_id,
+            body.get("machine_ids"),
+        )
+
+        _check_leave_conflict(db, int(existing.eb_id), existing.attendance_date,
+                              attendance_type)
+        _check_spell_hours_cap(
+            db, int(existing.eb_id), existing.attendance_date, existing.spell_id,
+            existing.spell_hours, existing.working_hours, idle_hours,
+            exclude_atten_id=daily_atten_id,
+        )
+
+        db.execute(text("""
+            UPDATE daily_attendance
+            SET attendance_type       = :attendance_type,
+                idle_hours            = :idle_hours,
+                worked_department_id  = :worked_department_id,
+                worked_designation_id = :worked_designation_id,
+                remarks               = :remarks,
+                update_date_time      = :now,
+                updated_by            = :updated_by
+            WHERE daily_atten_id = :id
+        """), {
+            "id": daily_atten_id,
+            "updated_by": modified_by,
+            "attendance_type": attendance_type,
+            "idle_hours": idle_hours,
+            "worked_department_id": int(sub_dept_id),
+            "worked_designation_id": int(designation_id),
+            "remarks": (body.get("remarks") or "").strip() or None,
+            "now": now_ist(),
+        })
+        _sync_machines(
+            db, daily_atten_id, int(existing.eb_id), int(existing.branch_id),
+            machine_ids, existing.spell_id, existing.attendance_date,
+            int(designation_id), updated_by=modified_by,
+        )
+        db.commit()
+        return {"message": "Attendance modified successfully",
+                "daily_atten_id": daily_atten_id}
+    except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
@@ -768,4 +1024,298 @@ def attendance_machines_by_designation(
     except HTTPException:
         raise
     except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+# ─── Attendance Open / Close ────────────────────────────────────────
+#
+# Attendance lands Closed (status 3 — every writer inserts '3', see
+# the attendance writers). To let a department correct a day the
+# whole (branch, date, spell, department) slice is re-opened to 1, and closed
+# back to 3 once the corrections are in. Nothing else moves, so records sitting
+# in any other status (rejected, pending) are untouched by both directions.
+#
+# Re-opening is time-boxed: a record can only go back to Open within
+# OPEN_WINDOW_HOURS of when it was CREATED. Closing has no such limit — the way
+# back to a locked day is always available. The cutoff is evaluated as
+# `NOW() - INTERVAL ... HOUR` in SQL, i.e. entirely in DB time: the tenant DB is
+# remote, so comparing a DB `created_date_time` against an app-server clock
+# would silently skew the window whenever the two drift or sit in different
+# timezones.
+OPEN_WINDOW_HOURS = 96
+
+# Biometric-posted staff rows (attendance_source = 'BIO') are rebuilt by the BIO
+# pipeline; the bulk open/close must not touch them.
+BIO_ATTENDANCE_SOURCE = "BIO"
+ATT_NOT_BIO_SQL = f"COALESCE(da.attendance_source, '') <> '{BIO_ATTENDANCE_SOURCE}'"
+
+
+# `spell` matches on spell_id when the row carries one and on the legacy spell
+# NAME string otherwise — older rows were written before spell_id existed and
+# the backfill left the ambiguous ones NULL (see
+# dbqueries/migrations/add_daily_attendance_spell_id.sql).
+# BIO-posted staff rows are outside the slice: "Open" would flip them to status 1
+# (dropping them from every status-3 report) and the next rebuild re-closes them.
+_SLICE_DAY_WHERE = f"""
+    da.branch_id = :branch_id
+      AND da.attendance_date = :attendance_date
+      AND da.is_active = 1
+      AND {ATT_NOT_BIO_SQL}
+"""
+
+_SLICE_SPELL_WHERE = """
+      AND (da.spell_id = :spell_id
+           OR (da.spell_id IS NULL AND da.spell = :spell_name))
+"""
+
+# worked_department_id = 0 means "every department of the spell", including the
+# rows with no worked_department_id at all — those are unreachable one department
+# at a time, so an all-departments close is the only thing that can lock them.
+_SLICE_DEPT_WHERE = """
+      AND (:worked_department_id = 0
+           OR da.worked_department_id = :worked_department_id)
+"""
+
+
+def get_attendance_open_close_status_query():
+    """Open/closed roll-up per (spell, department) for one branch + date.
+
+    Deliberately NOT spell-filtered: the page's Spell and Department dropdowns
+    are both built from this result, so they can only ever offer spells and
+    departments that actually marked attendance that day. One query feeds both
+    lists and the grid.
+
+    Grouped by the spell LABEL rather than spell_id, because a spell can appear
+    both as an id and as a bare name string on the same day (older rows predate
+    spell_id). `spell_id` comes back as MIN over the group — any resolved id
+    seen for that label — and is NULL only when every row of the group is
+    unresolved, which is exactly the ambiguous case the backfill refused to
+    guess at.
+    """
+    return text(f"""
+        SELECT MIN(da.spell_id)                               AS spell_id,
+               COALESCE(sp.spell_name, da.spell, '')          AS spell_name,
+               da.worked_department_id                        AS dept_id,
+               COALESCE(sd.sub_dept_desc, '')                 AS dept_name,
+               SUM(CASE WHEN CAST(da.status_id AS UNSIGNED) = {STATUS_OPEN}
+                        THEN 1 ELSE 0 END)                    AS open_count,
+               COUNT(*)                                       AS total_count
+        FROM daily_attendance da
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
+        LEFT JOIN spell_mst    sp ON sp.spell_id = da.spell_id
+        WHERE {_SLICE_DAY_WHERE}
+        GROUP BY COALESCE(sp.spell_name, da.spell, ''),
+                 da.worked_department_id,
+                 COALESCE(sd.sub_dept_desc, '')
+        ORDER BY spell_name, dept_name
+    """)
+
+
+def get_attendance_open_close_update_query():
+    """Flip every row of the slice that sits in :from_status over to :to_status.
+
+    :enforce_open_window = 1 additionally caps the flip to rows created within
+    the last OPEN_WINDOW_HOURS — passed only for the open direction.
+    """
+    return text(f"""
+        UPDATE daily_attendance da
+        SET da.status_id = :to_status,
+            da.update_date_time = :now,
+            da.updated_by = :updated_by
+        WHERE {_SLICE_DAY_WHERE} {_SLICE_SPELL_WHERE} {_SLICE_DEPT_WHERE}
+          AND CAST(da.status_id AS UNSIGNED) = :from_status
+          AND (:enforce_open_window = 0
+               OR da.created_date_time >= NOW() - INTERVAL {OPEN_WINDOW_HOURS} HOUR)
+    """)
+
+
+def get_attendance_open_close_stuck_query():
+    """Rows of the slice still sitting in :from_status after an update ran.
+
+    For an open, that is exactly the set the {OPEN_WINDOW_HOURS}-hour window
+    held back — it lets the caller be told what did NOT move instead of
+    reporting a silent partial success.
+    """
+    return text(f"""
+        SELECT COUNT(*) AS stuck
+        FROM daily_attendance da
+        WHERE {_SLICE_DAY_WHERE} {_SLICE_SPELL_WHERE} {_SLICE_DEPT_WHERE}
+          AND CAST(da.status_id AS UNSIGNED) = :from_status
+    """)
+
+
+def _slice_day_params(source) -> dict:
+    """branch_id / attendance_date, from a query-string or a JSON body."""
+    branch_id = source.get("branch_id")
+    attendance_date = source.get("attendance_date")
+    if not branch_id or not attendance_date:
+        raise HTTPException(
+            status_code=400,
+            detail="branch_id and attendance_date are required",
+        )
+    return {
+        "branch_id": int(branch_id),
+        "attendance_date": str(attendance_date),
+    }
+
+
+def _slice_spell_params(source) -> dict:
+    """The day params plus the spell keys the update is scoped by. spell_name is
+    optional — it only widens the match to rows that never got a spell_id."""
+    spell_id = source.get("spell_id")
+    if not spell_id:
+        raise HTTPException(status_code=400, detail="spell_id is required")
+    return {
+        **_slice_day_params(source),
+        "spell_id": int(spell_id),
+        "spell_name": source.get("spell_name") or None,
+    }
+
+
+@router.get("/attendance_open_close_status")
+def attendance_open_close_status(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Every (spell, department) that has attendance on one branch + date, with
+    its Open/Closed state. A department is Open when *any* of its records is
+    still in status 1.
+
+    The page builds its Spell and Department dropdowns from this, so both only
+    ever offer what the day's attendance actually contains.
+    """
+    try:
+        params = _slice_day_params(request.query_params)
+        rows = db.execute(get_attendance_open_close_status_query(), params).fetchall()
+        return {
+            "data": [
+                {
+                    "spell_id": int(r.spell_id) if r.spell_id is not None else None,
+                    "spell_name": r.spell_name or "(No spell)",
+                    "dept_id": int(r.dept_id) if r.dept_id is not None else None,
+                    "dept_name": r.dept_name or "(Unassigned)",
+                    "attendance_date": params["attendance_date"],
+                    "status": "Open" if int(r.open_count or 0) > 0 else "Close",
+                    "open_count": int(r.open_count or 0),
+                    "total_count": int(r.total_count or 0),
+                }
+                for r in rows
+            ]
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/attendance_open_close")
+def attendance_open_close(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Open or close a whole (branch, date, spell, department) attendance slice.
+
+    `worked_department_id` may be "all" (or 0) to cover every department of the
+    spell in one go — accepted for CLOSE only.
+
+    Only OPENING is gated by the shared password held in
+    `attendance_open_close_password` — it unlocks already-finalised records, so
+    a plain menu permission isn't enough of a brake. Closing just puts records
+    back into the state they are written in, so it needs no password.
+
+    Opening only reaches records created within the last OPEN_WINDOW_HOURS.
+    Closing is always allowed.
+    """
+    try:
+        body = parse_json_body(request)
+        params = _slice_spell_params(body)
+
+        action = str(body.get("action") or "").strip().lower()
+        if action not in ("open", "close"):
+            raise HTTPException(status_code=400, detail="action must be 'open' or 'close'")
+
+        raw_dept = str(body.get("worked_department_id") or "").strip().lower()
+        if raw_dept != "all" and not raw_dept.isdigit():
+            raise HTTPException(
+                status_code=400,
+                detail="worked_department_id must be a department id or 'all'",
+            )
+        worked_department_id = 0 if raw_dept == "all" else int(raw_dept)
+
+        is_open = action == "open"
+        # "All" locks a whole spell down in one go, which is safe. Unlocking
+        # wholesale is not — opening stays one department at a time.
+        if is_open and worked_department_id == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="Attendance can only be opened one department at a time",
+            )
+        if is_open:
+            stored = db.execute(text("""
+                SELECT password FROM attendance_open_close_password
+                ORDER BY id LIMIT 1
+            """)).fetchone()
+            if not stored or not stored.password:
+                raise HTTPException(
+                    status_code=400,
+                    detail="No open/close password is configured for this tenant",
+                )
+            if str(body.get("password") or "") != str(stored.password):
+                raise HTTPException(status_code=401, detail="Incorrect password")
+
+        from_status, to_status = (
+            (STATUS_APPROVED, STATUS_OPEN) if is_open
+            else (STATUS_OPEN, STATUS_APPROVED)
+        )
+        flip_params = {
+            **params,
+            "worked_department_id": worked_department_id,
+            "from_status": from_status,
+        }
+        result = db.execute(get_attendance_open_close_update_query(), {
+            **flip_params,
+            "to_status": str(to_status),
+            "now": datetime.now(),
+            "updated_by": token_data.get("user_id") if token_data else None,
+            "enforce_open_window": 1 if is_open else 0,
+        })
+        updated = result.rowcount or 0
+
+        # Anything left in the source status after an open is what the window
+        # blocked. Reported rather than swallowed — a partial open that looked
+        # like a full one would send someone editing records that never opened.
+        stuck = 0
+        if is_open:
+            stuck = int(db.execute(
+                get_attendance_open_close_stuck_query(), flip_params
+            ).scalar() or 0)
+            if updated == 0 and stuck > 0:
+                db.rollback()
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{stuck} record(s) were created more than "
+                        f"{OPEN_WINDOW_HOURS} hours ago and can no longer be opened"
+                    ),
+                )
+
+        db.commit()
+
+        message = (
+            f"Attendance {'opened' if is_open else 'closed'} for {updated} record(s)"
+        )
+        if stuck:
+            message += (
+                f" — {stuck} stayed closed, created more than "
+                f"{OPEN_WINDOW_HOURS} hours ago"
+            )
+        return {"message": message, "updated": updated, "blocked": stuck}
+    except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
         raise HTTPException(status_code=500, detail=str(e))

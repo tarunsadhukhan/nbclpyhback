@@ -20,6 +20,7 @@ from src.common.portal.users import router as co_portal_users_router
 from src.common.portal.menu import router as co_portal_menu_router
 from src.common.portal.approval import router as co_portal_approval_router
 from src.common.portal.mobile_menu import router as co_portal_mobile_menu_router
+from src.common.portal.clear_approve import router as co_portal_clear_approve_router
 from src.common.ctrldskAdmin.roles import router as co_ctrldsk_router
 from src.common.ctrldskAdmin.users import router as co_ctrldsk_users_router
 from src.common.ctrldskAdmin.orgs import router as co_ctrldsk_orgs_router
@@ -176,6 +177,11 @@ from src.hrms.wagesSalaryProcess import router as hrms_wages_salary_process_rout
 from src.hrms.winsomeWagesProcess import router as hrms_winsome_wages_router
 from src.hrms.winsomeGratuity import router as hrms_winsome_gratuity_router
 from src.hrms.winsomeAttendanceProcess import router as hrms_winsome_atten_router
+from src.hrms.winsomeWagesAdjustment import router as hrms_winsome_wages_adj_router
+from src.hrms.winsomeLayoff import router as hrms_winsome_layoff_router
+from src.hrms.winsomePlCl import router as hrms_winsome_plcl_router
+from src.hrms.winsomeStaff import router as hrms_winsome_staff_router
+from src.hrms.winsomePf import router as hrms_winsome_pf_router
 from src.hrms.staffSalaryProcess import router as hrms_staff_salary_process_router
 from src.common.attachments.router import router as attachments_router
 from src.config.cors import add_cors_middleware
@@ -214,6 +220,7 @@ app.include_router(co_portal_users_router, prefix="/api/admin/PortalData", tags=
 app.include_router(co_portal_menu_router, prefix="/api/admin/PortalData", tags=["PortalDataInAdmin"])
 app.include_router(co_portal_approval_router, prefix="/api/admin/PortalData", tags=["PortalDataInAdmin"])
 app.include_router(co_portal_mobile_menu_router, prefix="/api/admin/PortalData", tags=["PortalDataInAdmin"])
+app.include_router(co_portal_clear_approve_router, prefix="/api/admin/PortalData", tags=["PortalDataInAdmin"])
 app.include_router(co_ctrldsk_router, prefix="/api/ctrldskAdmin", tags=["ctrldsk-admin-roles"])
 app.include_router(co_ctrldsk_users_router, prefix="/api/ctrldskAdmin", tags=["ctrldsk-admin-users"])
 app.include_router(co_ctrldsk_orgs_router, prefix="/api/ctrldskAdmin", tags=["ctrldsk-admin-orgs"])
@@ -388,6 +395,11 @@ app.include_router(hrms_wages_salary_process_router, prefix="/api/hrms", tags=["
 app.include_router(hrms_winsome_wages_router, prefix="/api/hrms", tags=["hrms-winsome-wages"])
 app.include_router(hrms_winsome_gratuity_router, prefix="/api/winsomeGratuity", tags=["hrms-winsome-gratuity"])
 app.include_router(hrms_winsome_atten_router, prefix="/api/hrms", tags=["hrms-winsome-attendance"])
+app.include_router(hrms_winsome_wages_adj_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
+app.include_router(hrms_winsome_layoff_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
+app.include_router(hrms_winsome_plcl_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
+app.include_router(hrms_winsome_staff_router, prefix="/api/winsomeStaff", tags=["hrms-winsome-staff"])
+app.include_router(hrms_winsome_pf_router, prefix="/api/winsomePf", tags=["hrms-winsome-pf"])
 app.include_router(hrms_staff_salary_process_router, prefix="/api/hrms", tags=["hrms-staff-salary-process"])
 
 # Accounting routers

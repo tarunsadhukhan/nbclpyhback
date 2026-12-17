@@ -386,8 +386,8 @@ REPORTS: dict[str, dict[str, dict]] = {
         "pfTransactionDetails": spec("PF Transaction Details", pf_transaction_details, span="month",
                                      extra=ECODE_EXTRA),
         "pfEmpWiseMonthWiseTransactionPfCard": spec("PF Emp. Wise Month Wise Transaction [ PF Card ]", pf_card,
-                                                    span="month", extra=GRADE_EXTRA),
+                                                    span="lastYear", extra=GRADE_EXTRA),
         "employeeProvidentFundStatementPfSlip": spec("Employee Provident Fund Statement [ PF Slip ]", pf_slip,
-                                                     span="month", extra=GRADE_EXTRA),
+                                                     span="lastYear", extra=GRADE_EXTRA),
     },
 }

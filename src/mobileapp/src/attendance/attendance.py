@@ -776,7 +776,27 @@ def attendance_report():
                      WHERE ef.eb_id = da.eb_id AND ef.active = 1
                    ), 1, 0) AS has_photo,
                    dm.order_id                   AS dept_order_id,
-                   COALESCE(s.sub_dept_code, '') AS sub_dept_code
+                   COALESCE(s.sub_dept_code, '') AS sub_dept_code,
+                   -- Checklist columns (legacy AttendanceReport: Grade, EGroup,
+                   -- MainShift, ocp_code, UserID). Appended last on purpose: the
+                   -- leave UNION below binds by position.
+                   COALESCE(gt.grade_name, '')   AS grade_name,
+                   COALESCE(cm.cata_desc, '')    AS emp_group,
+                   COALESCE(sh.shift_name, '')   AS main_shift,
+                   COALESCE(d.occu_code, '')     AS occu_code,
+                   -- Last portal user to change the row, else who created it.
+                   -- The mobile app records neither, so face punches stay blank.
+                   COALESCE(uu.name, uc.name, '') AS user_name,
+                   CAST(da.status_id AS UNSIGNED) AS status_id,
+                   -- Entry time in IST for the checklist (W TIME). Live face
+                   -- punches store entry_time = NOW() of this UTC database, so
+                   -- it equals created_date_time; those get +5:30. Offline
+                   -- replays keep the phone's local (IST) clock and manual /
+                   -- portal rows hold the typed IST time, so they stay as is.
+                   TIME(CASE WHEN da.attendance_source = 'F'
+                              AND ABS(TIMESTAMPDIFF(SECOND, da.created_date_time, da.entry_time)) <= 300
+                             THEN da.entry_time + INTERVAL 330 MINUTE
+                             ELSE da.entry_time END) AS attendance_time_ist
             FROM daily_attendance da
             LEFT JOIN hrms_ed_personal_details p ON da.eb_id = p.eb_id
             LEFT JOIN hrms_ed_official_details o ON da.eb_id = o.eb_id and o.active=1
@@ -784,6 +804,11 @@ def attendance_report():
             LEFT JOIN designation_mst d ON da.worked_designation_id = d.designation_id
             LEFT JOIN spell_mst      sm ON sm.spell_id = da.spell_id
             LEFT JOIN dept_mst       dm ON s.dept_id = dm.dept_id
+            LEFT JOIN shift_mst      sh ON sh.shift_id = sm.shift_id
+            LEFT JOIN category_mst   cm ON cm.cata_id = o.catagory_id
+            LEFT JOIN grade_table    gt ON gt.grade_id = cm.grade_id
+            LEFT JOIN user_mst       uu ON uu.user_id = da.updated_by
+            LEFT JOIN user_mst       uc ON uc.user_id = da.created_by
             WHERE {date_condition} AND da.is_active = 1
               -- Drop rejected (4) and cancelled (6) ATTENDANCE rows -- this is
               -- da.status_id, not the employee's. COALESCE keeps rows with a
@@ -888,13 +913,22 @@ def attendance_report():
                    COALESCE(v.leave_type_description, '') AS remarks,
                    0                      AS has_photo,
                    ld.order_id            AS dept_order_id,
-                   COALESCE(ms.sub_dept_code, '') AS sub_dept_code
+                   COALESCE(ms.sub_dept_code, '') AS sub_dept_code,
+                   COALESCE(lg.grade_name, '')    AS grade_name,
+                   COALESCE(lc.cata_desc, '')     AS emp_group,
+                   ''                     AS main_shift,
+                   COALESCE(md.occu_code, '')     AS occu_code,
+                   ''                     AS user_name,
+                   3                      AS status_id,
+                   NULL                   AS attendance_time_ist
             FROM vw_leave_dates v
             JOIN hrms_ed_official_details o ON o.eb_id = v.eb_id AND o.active = 1
             JOIN hrms_ed_personal_details p ON p.eb_id = v.eb_id
             LEFT JOIN sub_dept_mst    ms ON o.sub_dept_id    = ms.sub_dept_id
             LEFT JOIN dept_mst        ld ON ms.dept_id       = ld.dept_id
             LEFT JOIN designation_mst md ON o.designation_id = md.designation_id
+            LEFT JOIN category_mst    lc ON lc.cata_id       = o.catagory_id
+            LEFT JOIN grade_table     lg ON lg.grade_id      = lc.grade_id
             WHERE {leave_date_condition}
               AND p.active = 1
               AND TRIM(o.emp_code) = %s
@@ -968,7 +1002,14 @@ def attendance_report():
                 'idle_hours':       float(row['idle_hours']),
                 'has_photo':        bool(row['has_photo']),
                 'machine_nos':      machine_nos,
-                'remarks':          row['remarks'] or ''
+                'remarks':          row['remarks'] or '',
+                'grade_name':       row['grade_name'] or '',
+                'emp_group':        row['emp_group'] or '',
+                'main_shift':       row['main_shift'] or '',
+                'occu_code':        row['occu_code'] or '',
+                'user_name':        row['user_name'] or '',
+                'status_id':        int(row['status_id']) if row['status_id'] is not None else None,
+                'attendance_time_ist': ('' if row.get('attendance_time_ist') in (None, '') else str(row['attendance_time_ist'])),
             })
 
         cursor.close()

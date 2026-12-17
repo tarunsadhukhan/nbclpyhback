@@ -39,8 +39,8 @@ def _db(hands, layout=LAYOUT):
     return db
 
 
-def _hand(dept_id, shift, cata_id, hands, cata_desc="01 - PERMANENT"):
-    return Row(dept_id=dept_id, cata_id=cata_id, cata_desc=cata_desc, shift=shift, hands=hands)
+def _hand(dept_id, shift, cata_id, hands, cata_desc="01 - PERMANENT", is_cash=0):
+    return Row(dept_id=dept_id, cata_id=cata_id, cata_desc=cata_desc, shift=shift, hands=hands, is_cash=is_cash)
 
 
 def _run(hands, layout=LAYOUT):
@@ -112,3 +112,26 @@ def test_unmapped_department_without_default_row_is_refused():
     with pytest.raises(HTTPException) as e:
         _run([_hand(6, "A", 84, 1)], layout=layout)
     assert e.value.status_code == 400 and "no report row" in e.value.detail
+
+
+def test_cash_attendance_counts_in_k_whatever_the_category():
+    _, heads, d, _ = _run([
+        _hand(1, "A", 84, 5),                   # permanent, regular -> PR.
+        _hand(1, "A", 84, 2, is_cash=1),        # permanent, cash -> K
+        _hand(1, "A", 86, 1, is_cash=1),        # casual (PF), cash -> K
+        _hand(2, "B", 90, 3, is_cash=1),        # T, cash -> K
+    ])
+    jute = d["101 - JUTE"]
+    assert jute[heads["A PR."]] == 5
+    assert jute[heads["A K"]] == 3
+    assert heads["A PF"] not in jute or jute[heads["A PF"]] == 0
+    assert jute["a_total"] == 8
+    assert d["102 - BATCHING"][heads["B K"]] == 3
+    assert d["102 - BATCHING"].get(heads["B T"], 0) == 0
+
+
+def test_cash_contractor_is_placed_by_department_not_contractor_row():
+    # CONTRACTOR (100) sends regular hands to row 303; on cash it counts as K on its department row.
+    _, heads, d, _ = _run([_hand(2, "A", 100, 4, cata_desc="CONTRACTOR", is_cash=1)])
+    assert d["102 - BATCHING"][heads["A K"]] == 4
+    assert heads["A K"] not in d["303 - Cont.Labour (P/Rated)"]

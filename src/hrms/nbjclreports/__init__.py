@@ -9,7 +9,8 @@ legacy group and report names). A spec:
 
     title     report heading
     dates     "range" (From + To) | "single" (one date = legacy ToDate / FNE date) | "none"
-    span      default period the page opens on: "day" | "fortnight" | "month"
+    span      default period the page opens on: "day" | "fortnight" | "month" |
+              "thisYear" | "lastYear" (current / last ended April-March year)
     max_days  longest allowed From..To range (default 400)
     extra     None or {"label": str, "options": [{"value", "label"}] or callable(db, branch_id) -> that list}
     build     build(db, branch_id, from_date, to_date, extra) -> (columns, rows[, download])

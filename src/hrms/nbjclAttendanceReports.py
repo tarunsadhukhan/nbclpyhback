@@ -523,6 +523,8 @@ def dept_ocp_hands(db, b, f, t, extra):
 
 
 HANDS_SHIFTS = ("A", "B", "C")
+# Column that Cash (attendance_type C) hands go to on Daily Shift Wise Hands.
+CASH_HANDS_ABBR = "K"
 
 
 def _hands_layout(db, b: int):
@@ -552,7 +554,8 @@ def daily_shift_wise_hands(db, b, f, t, extra):
     rows (an unmapped one counts on the row marked is_default); categories map to abbreviations (sheet
     CATMAST; unmapped ones show the first 7 characters of their name, as the workbook did) and may send
     their employees to a fixed row whatever the department (CONTRACTOR -> 303). A row with nobody
-    present is shown blank. Each column carries its shift as `group` ("A SHIFT"...), which the page
+    present is shown blank. Cash attendance (type C) is counted in the K column whatever the
+    employee's own category. Each column carries its shift as `group` ("A SHIFT"...), which the page
     merges above the shift's category columns and its TOTAL, like the workbook's two header rows."""
     layout, dept_row, cata = _hands_layout(db, b)
     if not layout:
@@ -561,7 +564,8 @@ def daily_shift_wise_hands(db, b, f, t, extra):
 
     rows = db.execute(text("""
         SELECT sd.dept_id, o.catagory_id AS cata_id, IFNULL(cm.cata_desc, 'UNASSIGNED') AS cata_desc,
-               sh.shift_name AS shift, COUNT(DISTINCT da.eb_id) AS hands
+               sh.shift_name AS shift, IF(da.attendance_type = 'C', 1, 0) AS is_cash,
+               COUNT(DISTINCT da.eb_id) AS hands
         FROM daily_attendance da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
@@ -570,7 +574,7 @@ def daily_shift_wise_hands(db, b, f, t, extra):
         JOIN shift_mst sh ON sh.shift_id = sp.shift_id
         WHERE da.branch_id = :b AND da.attendance_date = :t AND da.is_active = 1
           AND CAST(da.status_id AS UNSIGNED) = 3 AND IFNULL(da.attendance_type, '') <> 'O'
-        GROUP BY 1, 2, 3, 4"""), {"b": b, "t": t}).fetchall()
+        GROUP BY 1, 2, 3, 4, 5"""), {"b": b, "t": t}).fetchall()
 
     # columns: every abbreviation of the category map in its column order, then fallbacks met today
     col_order: dict[str, tuple] = {}
@@ -579,7 +583,16 @@ def daily_shift_wise_hands(db, b, f, t, extra):
             key = (m.col_order if m.col_order is not None else 9999, m.abbr)
             col_order[m.abbr] = min(col_order.get(m.abbr, key), key)
 
+    # Cash attendance (type C) counts in the K column whatever the employee's own category
+    # (permanent, badli, ...), and is placed like a K-category employee (its row override, if any).
+    cash_map = next((m for m in cata.values() if m.abbr == CASH_HANDS_ABBR), None)
+
+    def map_of(r):
+        return cash_map if getattr(r, "is_cash", 0) else cata.get(r.cata_id)
+
     def abbr_of(r) -> str:
+        if getattr(r, "is_cash", 0):
+            return CASH_HANDS_ABBR
         m = cata.get(r.cata_id)
         return m.abbr if m and m.abbr else r.cata_desc.strip()[:7]
 
@@ -595,7 +608,7 @@ def daily_shift_wise_hands(db, b, f, t, extra):
     for r in rows:
         if r.shift not in HANDS_SHIFTS:
             continue
-        m = cata.get(r.cata_id)
+        m = map_of(r)
         row_id = (m.row_id if m and m.row_id else None) or dept_row.get(r.dept_id) or default_row
         if row_id is None:
             unplaced += float(r.hands)

@@ -105,11 +105,11 @@ def _by_date(db, b, f, t, kind: str, ecode: str = ""):
     return cols, _layout(det, [lambda d: d["k_emp"]], _sums(True), "grp", "date", grand=False, footers=False)
 
 
-def _new_loan_checklist(db, b, f, t, extra):
-    """NewLoanChecklist_WIL (proc RPT_NewLoanCheckList, grade 'MILL-WORKMEN'): the period's PF loans by
+def new_loan_checklist(db, b, f, t, extra, grade="MILL-WORKMEN"):
+    """NewLoanChecklist_WIL (proc RPT_NewLoanCheckList; `extra` = sub group, staff only): the period's PF loans by
     loan date; Repay Cap. / Int. = the employee's first repayment of the To date's financial year."""
     fy = t.year if t.month >= 4 else t.year - 1  # legacy FYear rows are April..March (FYear not mirrored)
-    p = scope_args(b, f=f, t=t, fys=date(fy, 4, 1), fye=date(fy + 1, 3, 31), g="MILL-WORKMEN")
+    p = scope_args(b, f=f, t=t, fys=date(fy, 4, 1), fye=date(fy + 1, 3, 31), g=grade, sg=extra)
     adj = """SELECT a.LoanType, a.ECode, a.RepayCapital, a.RepayInterest, a.ToDate FROM PayLoanAdjust a
         JOIN (SELECT LoanType, ECode, {fn}(ToDate) m FROM PayLoanAdjust WHERE ToDate >= :fys AND ToDate {cmp} :fye
               GROUP BY LoanType, ECode) b ON a.LoanType = b.LoanType AND a.ECode = b.ECode AND a.ToDate = b.m"""
@@ -122,6 +122,7 @@ def _new_loan_checklist(db, b, f, t, extra):
         LEFT JOIN ({adj.format(fn='MAX', cmp='<=')}) T1 ON T0.LoanType = T1.LoanType AND T0.ECode = T1.ECode
         LEFT JOIN ({adj.format(fn='MIN', cmp='<')}) T2 ON T0.LoanType = T2.LoanType AND T0.ECode = T2.ECode
         WHERE T0.CompCode = :c AND T0.Location = :l AND T0.LoanDate BETWEEN :f AND :t AND T0.LoanType = 'PFLOAN' AND T0.Grade = :g
+          AND (:sg = '' OR T0.SubGroup = :sg)
         ORDER BY T0.LoanType, T0.LoanDate, T0.DocEntry""", p)
     for i, d in enumerate(det, 1):
         d.update(slno=i, payable=d["LoanSanction"] - (d["rcap"] + d["rint"]), emi_date=_dmy(d["EMIDate"]))
@@ -156,5 +157,5 @@ REPORTS: dict[str, dict[str, dict]] = {"loanAndAdvances": {
     "pfLoanRegisterWorkerWise": _spec("PF Loan Register Worker Wise", lambda db, b, f, t, x: _by_date(db, b, f, t, "pf", x),
                                       {"label": "Employee", "options": _ecode_options}),
     "advanceRegisterSummary": _spec("Advance Register Summary", lambda db, b, f, t, x: _summary(db, b, f, t, "adv")),
-    "newLoanCheckList": _spec("New Loan Check List", _new_loan_checklist),
+    "newLoanCheckList": _spec("New Loan Check List", new_loan_checklist),
 }}
