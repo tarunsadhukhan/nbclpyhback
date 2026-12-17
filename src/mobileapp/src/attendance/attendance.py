@@ -715,6 +715,25 @@ def monthly_report():
         return jsonify({"status": "error", "message": str(e)}), 500
 
 
+# designation_mst.occu_code exists in nbjcl but not in every tenant (winsome lacks
+# it), so the report asks once per database and sends a blank OCCU CODE otherwise.
+_OCCU_CODE_PRESENT = {}
+
+
+def _occu_code_sql(cursor, alias):
+    cursor.execute("SELECT DATABASE() AS db")
+    row = cursor.fetchone()
+    db_name = row['db'] if isinstance(row, dict) else row[0]
+    if db_name not in _OCCU_CODE_PRESENT:
+        cursor.execute(
+            """SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.COLUMNS
+               WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'designation_mst'
+                 AND COLUMN_NAME = 'occu_code'""")
+        r = cursor.fetchone()
+        _OCCU_CODE_PRESENT[db_name] = bool(r['n'] if isinstance(r, dict) else r[0])
+    return f"COALESCE({alias}.occu_code, '')" if _OCCU_CODE_PRESENT[db_name] else "''"
+
+
 # ── Attendance report (date-range filter) ────────────────────
 @attendance_bp.route('/attendance-report', methods=['GET'])
 def attendance_report():
@@ -752,6 +771,8 @@ def attendance_report():
 
         db     = get_db()
         cursor = db.cursor(dictionary=True)
+        occu_d  = _occu_code_sql(cursor, 'd')
+        occu_md = _occu_code_sql(cursor, 'md')
 
         # Build dynamic SQL query
         sql = f"""
@@ -783,7 +804,7 @@ def attendance_report():
                    COALESCE(gt.grade_name, '')   AS grade_name,
                    COALESCE(cm.cata_desc, '')    AS emp_group,
                    COALESCE(sh.shift_name, '')   AS main_shift,
-                   COALESCE(d.occu_code, '')     AS occu_code,
+                   {occu_d}                      AS occu_code,
                    -- Last portal user to change the row, else who created it.
                    -- The mobile app records neither, so face punches stay blank.
                    COALESCE(uu.name, uc.name, '') AS user_name,
@@ -917,7 +938,7 @@ def attendance_report():
                    COALESCE(lg.grade_name, '')    AS grade_name,
                    COALESCE(lc.cata_desc, '')     AS emp_group,
                    ''                     AS main_shift,
-                   COALESCE(md.occu_code, '')     AS occu_code,
+                   {occu_md}                      AS occu_code,
                    ''                     AS user_name,
                    3                      AS status_id,
                    NULL                   AS attendance_time_ist
