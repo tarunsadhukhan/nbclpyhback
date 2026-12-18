@@ -28,16 +28,21 @@ def _holidays(db, p: dict) -> int:
     return rows(db, "SELECT COUNT(*) n FROM PayOHoliday WHERE HolidayDate BETWEEN :f AND :t", p)[0]["n"]
 
 
+# daily_attendance equivalents of the legacy ATTEN columns: HeadCount = (Shift_HR - GatePass_HR) / 8,
+# Night_HR = 0.5 on a worked C-spell.
+HEAD = "GREATEST(IFNULL(da.spell_hours, 0) - IFNULL(da.idle_hours, 0), 0) / 8"
+NIGHT = ("IF(sp.spell_code = 'C' AND IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) > 0, 0.5, 0)")
+
+
 def _duty(db, p: dict, col: str) -> dict[str, float]:
-    """Round(SUM(<col>), 0) of the legacy view AttendanceReport (ATTEN + PayOEMP / ODPT / Shift / OUNIT inner
-    joins) for Work_Type 'DUTY', per ECode."""
+    """Round(SUM(<col>), 0) per ECode over the approved DUTY (attendance_type R) web attendance
+    (daily_attendance) of the period; col is HEAD or NIGHT."""
     return {r["e"]: r["v"] or 0.0 for r in rows(db, f"""
-        SELECT a.emp_code e, ROUND(SUM({col}), 0) v FROM ATTEN a
-        JOIN PayOEMP e ON a.emp_code = e.ECode
-        JOIN ODPT d ON a.dept_code = d.DeptCode AND a.ocp_code = d.OCPCode
-        JOIN Shift s ON a.WShift = s.SHIFTMSTID
-        JOIN OUNIT u ON a.WUnit = u.UCode
-        WHERE a.work_type = 'DUTY' AND a.WDate BETWEEN :f AND :t GROUP BY a.emp_code""", p)}
+        SELECT o.emp_code e, ROUND(SUM({col}), 0) v FROM daily_attendance da
+        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+        LEFT JOIN spell_mst sp ON sp.spell_id = da.spell_id
+        WHERE da.attendance_type = 'R' AND da.is_active = 1 AND CAST(da.status_id AS UNSIGNED) = 3
+          AND da.attendance_date BETWEEN :f AND :t GROUP BY o.emp_code""", p)}
 
 
 def pension_statement(db, b, f, t, extra):
@@ -45,7 +50,7 @@ def pension_statement(db, b, f, t, extra):
     (zero line); ABDay = month days - Sundays - holidays - duty head count."""
     p = _month(b, t)
     off = sum(d.weekday() == 6 for d in _days(p)) + _holidays(db, p)
-    duty = _duty(db, p, "a.HeadCount")
+    duty = _duty(db, p, HEAD)
     paid = rows(db, f"""
         SELECT e.ECode, e.PensionNo, e.UAN, e.EName, e.Grade, SUM(w.PF_Gross) Wages_Gross,
                SUM(ROUND(IF(w.PFEmployee > 0, w.PF_Gross, 0), 0)) PF_Gross,
@@ -121,7 +126,7 @@ def ecr_statement(db, b, f, t, extra):
     (NCP = Absent). Wages capped at 15000; EPS wages are the ESI gross, as in legacy."""
     p = _month(b, t)
     days, hol = _days(p), _holidays(db, p)
-    duty, night = _duty(db, p, "a.HeadCount"), _duty(db, p, "a.Night_HR / 8")
+    duty, night = _duty(db, p, HEAD), _duty(db, p, f"{NIGHT} / 8")
     leave = {r["ECode"]: r["n"] or 0.0 for r in rows(db, """SELECT ECode, SUM(PL + CL) n FROM PayJOLeave
         WHERE DocStatus = 'OPEN' AND FNEDate BETWEEN :f AND :t GROUP BY ECode""", p)}
     wages = rows(db, f"""

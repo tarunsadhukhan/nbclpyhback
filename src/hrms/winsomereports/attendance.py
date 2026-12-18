@@ -1,12 +1,14 @@
 """Winsome Reports > Attendance Register (see __init__.py).
 
-All reports read the legacy ATTEN mirror joined to PayOEMP / ODPT / Shift / OUNIT, exactly as the
-*_WIL Crystal commands (and procs ATTN_Register, ATTN_Register_Merge, RPT_DeptWiseOcpWiseSummary) do.
-Legacy view AttendanceReport = ATTEN inner-joined to PayOEMP, ODPT (dept + ocp), Shift and OUNIT.
-Scope: the branch's unit (ATTEN.WUnit = '01'); the legacy commands carry no company filter.
+Layouts follow the *_WIL Crystal commands (and procs ATTN_Register, ATTN_Register_Merge,
+RPT_DeptWiseOcpWiseSummary), but the rows come from the web attendance of the winsome database
+(daily_attendance + web masters, see _atten), not the legacy ATTEN mirror, which stops at the last copy.
+Scope: the selected Winsome branch.
 """
 import collections
 from datetime import timedelta
+
+from sqlalchemy.sql import text
 
 from src.hrms.winsomereports._common import _col, _dmy, _layout, _num, rows, scope_args, spec
 
@@ -14,38 +16,67 @@ WORK_GROUPS = ("PERMANENT", "CASUAL-1", "CASUAL-2", "CASUAL-3", "SPECIAL BADLI")
 
 
 def _atten(db, b, f, t, shift: str = "") -> list[dict]:
-    """ATTEN rows of the period with employee, ODPT, Shift and unit columns (outer-joined: each
-    report applies its own legacy join rule via `odpt` / `main_shift`)."""
+    """Approved web attendance (daily_attendance) of the period in the legacy ATTEN / AttendanceReport row
+    shape, so each report keeps the legacy layout. Mapping: WShift = spell_mst.spell_code, MainShift =
+    shift_mst.shift_name, ShiftHrs = spell_mst.working_hours, work type DUTY / OT = attendance_type R / O,
+    Shift_HR = spell_hours, GatePass_HR = idle_hours, Work_HR = working_hours - idle_hours, IsManual =
+    attendance_source 'M', dept / occupation = worked department / designation, Grade = STAFF when the
+    employee's department is a staff one (dept_mst.Worker_staff = 2) else MILL-WORKMEN, EGroup =
+    category_mst.cata_desc, EType and the department group = the worked department's WORKER / STAFF, unit =
+    the branch.
+    The web keeps no VOUCHER / IN PLACE work type and no occupation code (designation id stands in)."""
+    args = {**scope_args(b, f=f, t=t, s=shift), "b": b}  # scope_args also rejects a non-Winsome branch
+    mech = {r.daily_atten_id: r.codes or "" for r in db.execute(text("""
+        SELECT e.daily_atten_id, GROUP_CONCAT(DISTINCT m.mech_code ORDER BY m.mech_code) AS codes
+        FROM daily_ebmc_attendance e JOIN machine_mst m ON m.machine_id = e.mc_id
+        WHERE e.branch_id = :b AND e.attendace_date BETWEEN :f AND :t AND e.is_active = 1
+        GROUP BY e.daily_atten_id"""), args)}
     out = rows(db, """
-        SELECT A.ID, A.WDate AS wdate, IFNULL(A.WTime, '') AS wtime, A.WUnit AS unit, A.WShift AS wshift,
-               IFNULL(A.shift_id, '') AS shift_id, A.emp_code AS ecode, IFNULL(E.EName, '') AS ename,
-               IFNULL(E.Grade, '') AS grade, IFNULL(E.EGroup, '') AS egroup,
-               IFNULL(E.DeptCode, '') AS e_dept, IFNULL(E.DeptName, '') AS e_dname,
-               A.dept_code AS dept, A.ocp_code AS ocp, D.DeptCode IS NOT NULL AS odpt,
-               IFNULL(D.OCPName, '') AS oname, IFNULL(D.EType, '') AS etype,
-               CONCAT(IFNULL(D.DeptGrpCode, ''), '-', IFNULL(D.DeptGrpName, '')) AS mdept,
-               IFNULL(DN.DeptName, '') AS dname, S.DES AS main_shift, IFNULL(S.ShiftHrs, 0) AS spell_hr,
-               U.UName AS uname, UPPER(IFNULL(A.work_type, '')) AS work_type,
-               IFNULL(A.Shift_HR, 0) AS shift_hr, IFNULL(A.GatePass_HR, 0) AS gp_hr, IFNULL(A.Work_HR, 0) AS work_hr,
-               IFNULL(A.IsManual, '') AS manual,
-               CASE WHEN IFNULL(A.mch1_code, '') = '-1' THEN '' ELSE IFNULL(A.mch1_code, '') END AS mch1
-        FROM ATTEN A
-        JOIN PayOEMP E ON E.ECode = A.emp_code
-        LEFT JOIN ODPT D ON D.DeptCode = A.dept_code AND D.OCPCode = A.ocp_code
-        LEFT JOIN (SELECT DeptCode, MIN(DeptName) DeptName FROM ODPT GROUP BY DeptCode) DN ON DN.DeptCode = A.dept_code
-        LEFT JOIN Shift S ON S.SHIFTMSTID = A.WShift
-        LEFT JOIN OUNIT U ON U.UCode = A.WUnit
-        WHERE A.WDate BETWEEN :f AND :t AND A.WUnit = :u AND (:s = '' OR A.WShift = :s)
-        ORDER BY A.WDate, A.ID""", scope_args(b, f=f, t=t, s=shift))
+        SELECT da.daily_atten_id AS ID, da.attendance_date AS wdate,
+               IFNULL(DATE_FORMAT(da.entry_time, '%H:%i'), '') AS wtime, :u AS unit,
+               IFNULL(sp.spell_code, '') AS wshift, IFNULL(sp.spell_id, '') AS shift_id,
+               o.emp_code AS ecode,
+               IFNULL(CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
+                                NULLIF(TRIM(p.last_name), '')), '') AS ename,
+               IF(ed.Worker_staff = 2, 'STAFF', 'MILL-WORKMEN') AS grade, IFNULL(cm.cata_desc, '') AS egroup,
+               IFNULL(ed.dept_code, '') AS e_dept, IFNULL(ed.dept_desc, '') AS e_dname,
+               IFNULL(d.dept_code, '') AS dept, IFNULL(CAST(g.designation_id AS CHAR), '') AS ocp,
+               (d.dept_id IS NOT NULL AND g.designation_id IS NOT NULL) AS odpt,
+               IFNULL(g.desig, '') AS oname, IF(d.Worker_staff = 2, 'STAFF', 'WORKER') AS etype,
+               IF(d.Worker_staff = 2, 'STAFF', 'WORKER') AS mdept,
+               IFNULL(d.dept_desc, '') AS dname, sh.shift_name AS main_shift,
+               IFNULL(sp.working_hours, 0) AS spell_hr, br.branch_name AS uname,
+               CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT'
+                    ELSE UPPER(IFNULL(da.attendance_type, '')) END AS work_type,
+               IFNULL(da.spell_hours, 0) AS shift_hr, IFNULL(da.idle_hours, 0) AS gp_hr,
+               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr,
+               IF(da.attendance_source = 'M', 'Y', 'N') AS manual
+        FROM daily_attendance da
+        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+        LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
+        LEFT JOIN sub_dept_mst esd ON esd.sub_dept_id = o.sub_dept_id
+        LEFT JOIN dept_mst ed ON ed.dept_id = esd.dept_id
+        LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
+        LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
+        LEFT JOIN designation_mst g ON g.designation_id = da.worked_designation_id
+        LEFT JOIN spell_mst sp ON sp.spell_id = da.spell_id
+        LEFT JOIN shift_mst sh ON sh.shift_id = sp.shift_id
+        LEFT JOIN branch_mst br ON br.branch_id = da.branch_id
+        WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND da.is_active = 1
+          AND CAST(da.status_id AS UNSIGNED) = 3 AND (:s = '' OR sp.spell_code = :s)
+        ORDER BY da.attendance_date, da.daily_atten_id""", args)
     for r in out:
+        r["odpt"] = bool(r["odpt"])
+        r["mch1"] = (mech.get(r["ID"]) or "").split(",")[0]
         # legacy head count: 1, or 0 when the whole shift went on gate pass
         r["head"] = 0.0 if (r["gp_hr"] and r["gp_hr"] == r["shift_hr"]) else 1.0
     return out
 
 
 def _shifts(db, b):
-    return [{"value": r["SHIFTMSTID"], "label": r["SHIFTMSTID"]}
-            for r in rows(db, "SELECT SHIFTMSTID FROM Shift ORDER BY SHIFTMSTID")]
+    return [{"value": r["spell_code"], "label": r["spell_code"]}
+            for r in rows(db, "SELECT DISTINCT spell_code FROM spell_mst WHERE spell_code IS NOT NULL ORDER BY spell_code")]
 
 
 SHIFT = {"label": "Shift", "options": _shifts}
@@ -106,7 +137,7 @@ def worktype_details(db, b, f, t, extra):
              "outsider": h if g == "OUTSIDER" else 0.0, "contractor": h if g == "CONTRACTOR" else 0.0,
              "others": h if g not in ("MILL-WORKMEN", "OUTSIDER", "CONTRACTOR") else 0.0}
         v["total"] = sum(v.values())
-        desig = f"{r['ocp']} - {r['oname']}"
+        desig = r["oname"]
         det.append({"_s": (r["unit"], r["wdate"], r["wshift"], f"{r['dept']}-{r['dname']}", desig, r["mch1"],
                            r["grade"], r["ename"]),
                     "k_uds": _uds(r), "k_dept": f"{r['dept']}-{r['dname']}", "k_desig": desig,
@@ -269,9 +300,9 @@ def department_summary(db, b, f, t, extra):
 def occupation_summary(db, b, f, t, extra):
     """Occupationwisesummary_WIL: hands per occupation over the period, by unit, shift and department."""
     items = [{**r, **_hands(r)} for r in _atten(db, b, f, t, extra) if r["odpt"]]
-    det = _agg(items, lambda r: ((r["unit"], r["wshift"], f"{r['dept']}-{r['dname']}", f"{r['ocp']} - {r['oname']}"),
+    det = _agg(items, lambda r: ((r["unit"], r["wshift"], f"{r['dept']}-{r['dname']}", r["oname"]),
                                  {"k_unit": f"UNIT : {r['uname'] or r['unit']}", "k_shift": f"SHIFT : {r['wshift']}",
-                                  "k_dept": f"{r['dept']}-{r['dname']}", "dept": f"{r['ocp']} - {r['oname']}"}),
+                                  "k_dept": f"{r['dept']}-{r['dname']}", "dept": r["oname"]}),
                HANDS)
     levels = [lambda d: d["k_unit"], lambda d: d["k_shift"], lambda d: d["k_dept"]]
     return _hands_cols("Unit / Shift / Department", "Occupation"), _layout(det, levels, HANDS, "grp", "dept")

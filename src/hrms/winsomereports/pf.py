@@ -1,5 +1,5 @@
 """Winsome Reports > PF & ESI Reports (see __init__.py) — ports of the *_WIL.rpt reports over the mirrored
-legacy tables PayWages (fortnight pay rows), PayOEMP (employee master), ATTEN and PayPFTranDTL (PF ledger:
+legacy tables PayWages (fortnight pay rows), PayOEMP (employee master), daily_attendance (web attendance) and PayPFTranDTL (PF ledger:
 P = 1 opening, 2 wages, 3 salary, 5 interest, 8 closing, 11 PF loan opening, 13 NR loan, 14 PF loan).
 
 The legacy procs' #RPT temp tables are rebuilt as Python lists. Filters: the two contribution ledgers and
@@ -43,6 +43,13 @@ def _int_rate(db, t: date) -> float:
     return r[0]["INT_Rate"] if r else 8.10
 
 
+# employees with approved web attendance (daily_attendance) between {f} and {t}
+ATTENDED = """SELECT o.emp_code COLLATE utf8mb4_unicode_ci FROM daily_attendance da
+              JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+              WHERE da.attendance_date BETWEEN {f} AND {t} AND da.is_active = 1
+                AND CAST(da.status_id AS UNSIGNED) = 3"""
+
+
 def _ledger_base(db, b, f, t, extra, with_prev_year: bool):
     """RPT_PFContLedger / RPT_PFContLedgerEmpWise common part: mill workers with a PF number and attendance
     in the period (or the year before), their WAGES rows per fortnight column and last year's PF totals.
@@ -53,12 +60,12 @@ def _ledger_base(db, b, f, t, extra, with_prev_year: bool):
     when a fortnight had both a WAGES and an OT slip; the OT slip carries no PF, so only WAGES rows are read."""
     pf, pt = _year_back(f), _year_back(t)
     k = scope_args(b, f=f, t=t, pf=pf, pt=pt, e=extra)
-    prev_att = "OR ECode IN (SELECT emp_code FROM ATTEN WHERE WDate BETWEEN :pf AND :pt)" if with_prev_year else ""
+    prev_att = f"OR ECode IN ({ATTENDED.format(f=':pf', t=':pt')})" if with_prev_year else ""
     emps = rows(db, f"""
         SELECT e.*, (SELECT FName FROM FYEAR WHERE StartDate <= :t AND EndDate >= :f LIMIT 1) AS FYear
         FROM PayOEMP e
         WHERE CompCode = :c AND Grade = 'MILL-WORKMEN' AND TRIM(PFNo) <> '' AND (:e = '' OR ECode = :e)
-          AND (ECode IN (SELECT emp_code FROM ATTEN WHERE WDate BETWEEN :f AND :t) {prev_att})
+          AND (ECode IN ({ATTENDED.format(f=':f', t=':t')}) {prev_att})
         ORDER BY DeptCode, ECode""", k)
     wages: dict = collections.defaultdict(lambda: collections.defaultdict(float))
     for w in rows(db, """
