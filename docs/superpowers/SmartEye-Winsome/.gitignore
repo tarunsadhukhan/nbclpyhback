@@ -1,0 +1,3 @@
+_dbmigrate/config.local.ps1
+_dbmigrate/logs/
+_dbmigrate/out/
