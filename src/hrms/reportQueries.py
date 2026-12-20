@@ -532,7 +532,7 @@ def get_full_attendance_query():
              WHEN da.attendance_source IN ('F', 'Face') THEN 'Facial'
              WHEN da.attendance_source = 'P' THEN 'Logs'
              ELSE COALESCE(da.attendance_source, '') END AS source,
-        CASE da.attendance_type WHEN 'R' THEN 'Regular' WHEN 'O' THEN 'OT'
+        CASE da.attendance_type WHEN 'R' THEN 'Duty' WHEN 'O' THEN 'OT'
              WHEN 'C' THEN 'Cash' ELSE COALESCE(da.attendance_type, '') END AS att_type,
         sm.status_name,
         da.remarks

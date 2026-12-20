@@ -319,7 +319,7 @@ def _check_leave_conflict(db: Session, eb_id, attendance_date, attendance_type):
             raise HTTPException(
                 status_code=400,
                 detail="Employee is on paid leave on this date — only Cash or "
-                       "Over Time attendance is allowed, not Regular",
+                       "Over Time attendance is allowed, not Duty",
             )
     else:
         raise HTTPException(
