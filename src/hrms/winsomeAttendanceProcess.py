@@ -3,11 +3,20 @@ Winsome Attendance Process — port of the legacy Smart-Eye Winsome (Smart_Eye_J
 menu Reports > "Attendance Process" (ProcessFrm -> EXEC Attn_Process WDate, WShift) and
 "Attendance Process - BULK" (FrmProcessBulk -> EXEC ATTEN_PROCESS_BULK FromDate, ToDate).
 
-Attn_Process rebuilds the processed attendance `ATTEN` for one date + shift from the raw punches in
-`ATTENDANCE` (latest row per worker), then applies the legacy work-type rules (DUTY -> OT). Every table is
-the legacy one mirrored into the tenant DB under its legacy name (ATTENDANCE, ATTEN, PayOEMP, OMCH, OJOB,
-Shift, ODPT, OUNIT, PayJOLeave, PayOHoliday, PaySalaryPeriod — dbqueries/migrations/migrate_payowagesrate_ocp.py).
-Its output feeds the Winsome Wages process (winsomeWagesProcess.py), which reads ATTEN.
+Attn_Process rebuilds the processed attendance `ATTEN` for one date + shift, then applies the legacy work-type
+rules (DUTY -> OT). Its source is the approved web attendance `daily_attendance` (active, status 3; latest row
+per worker), mapped to the legacy raw-punch (ATTENDANCE) columns — legacy read ATTENDANCE itself:
+  WShift / shift_id = spell_mst.spell_code; emp_code = hrms_ed_official_details.emp_code;
+  dept_code / ocp_code = the worked designation's department code and the ODPT occupation of the same
+  department with the same name (OCPName = designation_mst.desig); mch1 / mch2 = the first two machines of
+  daily_ebmc_attendance (machine_mst.mech_code = OMCH.CODE); work_type DUTY / OT = attendance_type R / O;
+  GatePass_HR = idle_hours; IsManual = 'Y' for attendance_source 'M'; Job1_code: the web records no weaving
+  line, so a Helper (1608) / Line Sardar (1609) gets the line of their latest earlier ATTEN row (user's choice
+  2026-12-18).
+The other tables are the legacy ones mirrored into the tenant DB under their legacy names (ATTEN, PayOEMP,
+OMCH, OJOB, Shift, ODPT, OUNIT, PayJOLeave, PayOHoliday, PaySalaryPeriod). Its output feeds the Winsome Wages
+process (winsomeWagesProcess.py), which reads ATTEN. Any date may be processed (user, 2026-12-18): a date
+whose web attendance is incomplete loses the legacy ATTEN rows it had.
 
 ponytail: not ported — the Atten_L date/shift lock (empty in legacy, never used), SP_PLog audit rows, and
 Attn_Process's optional @SPECode (no legacy screen passes it).
@@ -33,6 +42,40 @@ _COPY = ("ID, entry_id, date_time, shift_id, emp_code, dept_code, ocp_code, mch1
          "Incentive_Amt, MiscEarn, Oil_Amt, HRA_Amt, HeadCount, Reason, AuthorisedBy, Remarks, CreatedDate, "
          "UpdatedDate, PCName, UpdatedBy, UpdatedPCName")
 
+# daily_attendance of :d / :s in the legacy raw-punch (ATTENDANCE) shape, latest row per worker. Web columns
+# use other character sets / collations than the legacy mirror, hence the CONVERT ... COLLATEs.
+_U = "COLLATE utf8mb4_unicode_ci"
+_RAW = f"""(SELECT da.daily_atten_id ID, CONCAT('WEB-', da.daily_atten_id) entry_id,
+           DATE_FORMAT(IFNULL(da.entry_time, da.attendance_date), '%Y-%m-%d %H:%i:%s') date_time,
+           CONVERT(sp.spell_code USING utf8mb4) {_U} shift_id, o.emp_code {_U} emp_code, CONVERT(IFNULL(d.dept_code, '') USING utf8mb4) {_U} dept_code,
+           IFNULL((SELECT MIN(od.OCPCode) FROM ODPT od WHERE od.DeptCode = d.dept_code {_U}
+                     AND TRIM(od.OCPName) = TRIM(g.desig) {_U}), '') ocp_code,
+           CONVERT(IFNULL(SUBSTRING_INDEX(mc.codes, ',', 1), '-1') USING utf8mb4) {_U} mch1_code,
+           CONVERT(IF(mc.codes LIKE '%,%', SUBSTRING_INDEX(SUBSTRING_INDEX(mc.codes, ',', 2), ',', -1), '-1') USING utf8mb4) {_U} mch2_code,
+           CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT'
+                ELSE CONVERT(IFNULL(da.attendance_type, '') USING utf8mb4) END {_U} work_type,
+           CONVERT(IFNULL(CAST(da.created_by AS CHAR), '') USING utf8mb4) {_U} userid, '01' WUnit, da.attendance_date WDate,
+           IFNULL(DATE_FORMAT(da.entry_time, '%H:%i:%s'), '') WTime, CONVERT(sp.spell_code USING utf8mb4) {_U} WShift,
+           IF(da.attendance_source = 'M', 'Y', 'N') IsManual, IFNULL(da.idle_hours, 0) GatePass_HR,
+           CONVERT(IFNULL(LEFT(da.remarks, 250), '') USING utf8mb4) {_U} Remarks, da.created_date_time CreatedDate,
+           IFNULL(da.update_date_time, '1900-01-01') UpdatedDate, IFNULL(CAST(da.updated_by AS CHAR), '') UpdatedBy
+    FROM daily_attendance da
+    JOIN (SELECT o2.emp_code, MAX(d2.daily_atten_id) id FROM daily_attendance d2
+          JOIN hrms_ed_official_details o2 ON o2.eb_id = d2.eb_id AND o2.active = 1
+          JOIN spell_mst s2 ON s2.spell_id = d2.spell_id
+          WHERE d2.attendance_date = :d AND s2.spell_code = :s AND d2.is_active = 1
+            AND CAST(d2.status_id AS UNSIGNED) = 3
+          GROUP BY o2.emp_code) last ON last.id = da.daily_atten_id
+    JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+    JOIN spell_mst sp ON sp.spell_id = da.spell_id
+    LEFT JOIN designation_mst g ON g.designation_id = da.worked_designation_id
+    LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
+    LEFT JOIN dept_mst d ON d.dept_id = IFNULL(g.dept_id, sd.dept_id)
+    LEFT JOIN (SELECT e.daily_atten_id, GROUP_CONCAT(DISTINCT m.mech_code ORDER BY m.mech_code) codes
+               FROM daily_ebmc_attendance e JOIN machine_mst m ON m.machine_id = e.mc_id
+               WHERE e.attendace_date = :d AND e.is_active = 1 GROUP BY e.daily_atten_id) mc
+           ON mc.daily_atten_id = da.daily_atten_id)"""
+
 # legacy view AttendanceReport (only the columns Attn_Process reads; its inner joins drop unmapped rows)
 _AR = """(SELECT T0.emp_code ECode, T0.WDate, T0.WShift, T0.work_type, T0.Work_HR, T1.Grade, T1.EGroup,
                  T3.DES MainShift
@@ -53,20 +96,26 @@ _STEPS = [
          <> '(NONE)', X5.mch1_code, '-1'),
       IF(IFNULL((SELECT O.DES FROM OMCH O WHERE O.CODE = X5.mch2_code AND O.DEPT = X5.dept_code LIMIT 1), '')
          <> '(NONE)', X5.mch2_code, '-1'),
-      IF(IFNULL((SELECT O.DES FROM OJOB O WHERE O.CODE = X5.Job1_code AND O.DEPT = X5.dept_code LIMIT 1), '')
-         <> '(NONE)', X5.Job1_code, '-1'),
-      '-1', X5.work_type, X5.userid, X5.WUnit, X5.WDate, X5.WTime, X5.WShift, X5.IsManual,
+      '-1', '-1', X5.work_type, X5.userid, X5.WUnit, X5.WDate, X5.WTime, X5.WShift, X5.IsManual,
       IFNULL((SELECT ShiftHrs FROM Shift WHERE SHIFTID = X5.WShift LIMIT 1), 0),
       X5.GatePass_HR,
       IFNULL((SELECT ShiftHrs FROM Shift WHERE SHIFTID = X5.WShift LIMIT 1), 0) - X5.GatePass_HR,
       0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      IFNULL(X5.Reason, ''), IFNULL(X5.AuthorisedBy, ''), IFNULL(X5.Remarks, ''),
-      X5.CreatedDate, X5.UpdatedDate, IFNULL(X5.PCName, ''), IFNULL(X5.UpdatedBy, ''), IFNULL(X5.UpdatedPCName, '')
-    FROM (SELECT emp_code, MAX(ID) ID FROM ATTENDANCE
-          WHERE WDate = :d AND WShift = :s
-            AND emp_code NOT IN (SELECT ECode FROM PayOEMP WHERE Grade = 'STAFF')
-          GROUP BY emp_code) X3
-    JOIN ATTENDANCE X5 ON X5.emp_code = X3.emp_code AND X5.ID = X3.ID AND X5.WDate = :d AND X5.WShift = :s""",
+      '', '', X5.Remarks, X5.CreatedDate, X5.UpdatedDate, '', X5.UpdatedBy, ''
+    FROM {_RAW} X5
+    WHERE X5.emp_code NOT IN (SELECT ECode FROM PayOEMP WHERE Grade = 'STAFF')""",
+    # Helper / Line Sardar: weaving line of the worker's latest earlier ATTEN row (web keeps no line)
+    """UPDATE ATTEN a
+       JOIN (SELECT j.emp_code, MAX(j.job) job FROM (
+               SELECT x.emp_code,
+                      (SELECT y.Job1_code FROM ATTEN y WHERE y.emp_code = x.emp_code AND y.Job1_code <> '-1'
+                         AND y.ocp_code IN ('1608', '1609') AND y.WDate < :d
+                       ORDER BY y.WDate DESC, y.ID DESC LIMIT 1) job
+               FROM ATTEN x WHERE x.WDate = :d AND x.WShift = :s AND x.ocp_code IN ('1608', '1609')
+               GROUP BY x.emp_code) j
+             WHERE j.job IS NOT NULL GROUP BY j.emp_code) l ON l.emp_code = a.emp_code
+       SET a.Job1_code = l.job
+       WHERE a.WDate = :d AND a.WShift = :s AND a.ocp_code IN ('1608', '1609') AND a.Job1_code = '-1'""",
     # mch2 '0000' entered against WDate 07/03/2021 / ECode 20202
     """UPDATE ATTEN SET mch2_code = '-1' WHERE WDate = :d AND WShift = :s AND dept_code = '111'
        AND ocp_code IN ('070304', '070305') AND mch1_code <> '-1' AND mch2_code = '0000' AND GatePass_HR = 0""",
@@ -127,10 +176,15 @@ def attn_process(db: Session, wdate: date, wshift: str) -> int:
 
 
 def atten_process_bulk(db: Session, from_d: date, to_d: date) -> list[dict]:
-    """Legacy ATTEN_PROCESS_BULK: clear ATTEN for the range, then Attn_Process each raw (date, shift)."""
+    """Legacy ATTEN_PROCESS_BULK: clear ATTEN for the range, then Attn_Process each (date, shift) that has
+    approved web attendance."""
     db.execute(text("DELETE FROM ATTEN WHERE WDate >= :f AND WDate <= :t"), {"f": from_d, "t": to_d})
-    pairs = db.execute(text("""SELECT WDate, WShift FROM ATTENDANCE WHERE WDate >= :f AND WDate <= :t
-                               GROUP BY WDate, WShift ORDER BY WDate, WShift"""), {"f": from_d, "t": to_d}).all()
+    pairs = db.execute(text("""SELECT da.attendance_date, sp.spell_code FROM daily_attendance da
+                               JOIN spell_mst sp ON sp.spell_id = da.spell_id
+                               WHERE da.attendance_date >= :f AND da.attendance_date <= :t AND da.is_active = 1
+                                 AND CAST(da.status_id AS UNSIGNED) = 3
+                               GROUP BY da.attendance_date, sp.spell_code
+                               ORDER BY da.attendance_date, sp.spell_code"""), {"f": from_d, "t": to_d}).all()
     return [{"wdate": d.isoformat(), "wshift": s, "rows": attn_process(db, d, s)} for d, s in pairs]
 
 

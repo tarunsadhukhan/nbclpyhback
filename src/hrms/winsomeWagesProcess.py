@@ -7,6 +7,8 @@ the legacy tables mirrored into the tenant DB under their legacy names (ATTEN, P
 PayODARate, PayWHoliday, PayJOLeave, PayM_Adjustment, PayOQTR, PayOLoan, PayPFTranDTL, PaySalaryPeriod,
 PayWages ... — see dbqueries/migrations/migrate_payowagesrate_ocp.py) and writes the result into `PayWages`.
 The period is then copied into `paywages` (shared columns) for the HRMS reports.
+Its attendance input ATTEN is built by the Attendance Process (winsomeAttendanceProcess.py) from the web
+attendance (daily_attendance), so process attendance for the period before running wages.
 
 Legacy guard kept: a period whose bank file was generated (PayWagesH row) cannot be re-processed.
 ponytail: "Lock Period" (SP_WagesProcessingH, bank file) and the Learner / Staff Salary STypes are not ported.

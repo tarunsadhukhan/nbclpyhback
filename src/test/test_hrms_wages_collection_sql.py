@@ -82,8 +82,16 @@ def test_attendance_incentive_counts_adjusted_hours():
     step = [i for i, st in enumerate(statements) if "'ATTINC'" in st.split("FROM")[0]]
     adjust = [i for i, st in enumerate(statements) if "'ADJHR'" in st.split("FROM")[0]]
     assert len(step) == 1 and len(adjust) == 1
-    assert "dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST', 'STL')" in statements[step[0]]
+    assert "dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST')" in statements[step[0]]
     assert adjust[0] < step[0]
+
+
+def test_attendance_incentive_eligibility_excludes_leave_hours():
+    """Legacy never paid a worker who reached 96 hours only with leave (EB 160362, OCT/26/02:
+    64 work + 16 holiday + 40 leave was paid Rs 160)."""
+    step = next(st for st in _statements() if "'ATTINC'" in st.split("FROM")[0])
+    assert "'STL'" not in step and "stl_days" not in step
+    assert "WHERE (x.wk_hrs + x.ns_hrs + x.fest_hrs) >= m.eligibility_hrs" in step
 
 
 def test_stl_is_paid_in_the_period_it_is_entered_in():

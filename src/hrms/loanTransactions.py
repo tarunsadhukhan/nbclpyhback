@@ -216,10 +216,11 @@ def loan_setup(
         SELECT DISTINCT Grade FROM paywages WHERE CompCode = :c AND Location = :l AND Grade <> ''
         ORDER BY Grade
     """), {"c": comp, "l": loc}).scalars().all()
+    # No STATUS filter: the legacy-migrated periods all carry STATUS 4.
     periods = db.execute(text("""
         SELECT ID AS id, code, name, FROM_DATE AS from_date, TO_DATE AS to_date
         FROM pay_period
-        WHERE branch_id = :b AND IFNULL(STATUS, 0) NOT IN (4, 6) AND code IS NOT NULL
+        WHERE branch_id = :b AND code IS NOT NULL
         ORDER BY FROM_DATE DESC, ID DESC
     """), {"b": branch_id})
     return {"data": {"loan_types": _rows(types), "grades": list(grades), "periods": _rows(periods)}}

@@ -1005,9 +1005,11 @@ HAVING SUM(h.Adj_DAAmt) <> 0;
 -- =====================================================================================
 -- 25. Attendance Incentive  ->  Atten_Amt
 --     atten_incentive_mst rule of the worker's category. Eligible when
---     WK HRS + NS HRS + HOLIDAY HRS + LEAVE HRS >= eligibility_hrs (96); paid on
+--     WK HRS + NS HRS + HOLIDAY HRS >= eligibility_hrs (96); paid on
 --     WK HRS + NS HRS: amount x ROUND(hours / per_hrs).
 --     WK HRS includes the hour adjustments (ADJHR), as legacy PayWages.Work_HR does.
+--     Leave (STL) hours do not count toward eligibility: legacy PayWages never paid
+--     a worker who reached 96 only with leave (0 of 741 such slips since 2025).
 --     Reads the hours collected by steps 1-4 and 9, so it must run after them.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
@@ -1026,11 +1028,10 @@ FROM (
     SELECT dc.eb_id,
            SUM(dc.working_hours) AS wk_hrs,
            SUM(dc.ns_hrs)        AS ns_hrs,
-           SUM(dc.fest_hours)    AS fest_hrs,
-           SUM(dc.stl_days) * 8  AS leave_hrs
+           SUM(dc.fest_hours)    AS fest_hrs
     FROM nbjcl.nbjcl_wages_data_collection dc
     WHERE dc.period_id = @period_id
-      AND dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST', 'STL')
+      AND dc.updt_from IN ('ATT', 'ADJHR', 'NSH', 'FEST')
     GROUP BY dc.eb_id
 ) x
 INNER JOIN nbjcl.hrms_ed_official_details o
@@ -1039,7 +1040,7 @@ INNER JOIN nbjcl.atten_incentive_mst m
     ON m.branch_id = @branch_id
     AND m.cata_id = o.catagory_id
     AND m.active = 1
-WHERE (x.wk_hrs + x.ns_hrs + x.fest_hrs + x.leave_hrs) >= m.eligibility_hrs
+WHERE (x.wk_hrs + x.ns_hrs + x.fest_hrs) >= m.eligibility_hrs
   AND m.per_hrs > 0;
 
 
