@@ -91,11 +91,64 @@ _ATTENDANCE_LIST_FROM_WHERE = """
 """
 
 
-def get_daily_attendance_count_query():
-    return text("SELECT COUNT(*) AS total" + _ATTENDANCE_LIST_FROM_WHERE)
+# Grid column -> SQL expression, for server-side sort and the Filter popup.
+# Only these fixed fragments reach the SQL text; user values are bind params.
+_ATTENDANCE_LIST_COLUMNS = {
+    "eb_no": "o.emp_code",
+    "worker_name": "TRIM(CONCAT(COALESCE(p.first_name, ''), ' ', COALESCE(p.middle_name, ''), "
+                   "' ', COALESCE(p.last_name, '')))",
+    "attendance_date": "da.attendance_date",
+    "spell": "COALESCE(sp.spell_name, da.spell, '')",
+    "attendance_type": "da.attendance_type",
+    "worked_department": "COALESCE(sd.sub_dept_desc, '')",
+    "worked_designation": "COALESCE(des.desig, '')",
+    "working_hours": "COALESCE(da.working_hours, 0)",
+    "idle_hours": "COALESCE(da.idle_hours, 0)",
+    "status_id": "CAST(da.status_id AS UNSIGNED)",
+}
+# Filter popup columns beyond the fixed ones in _ATTENDANCE_LIST_FROM_WHERE:
+# text columns match "contains", hour columns match the exact number.
+_ATTENDANCE_TEXT_FILTERS = ("worker_name", "spell", "worked_department", "worked_designation")
+_ATTENDANCE_NUMBER_FILTERS = ("working_hours", "idle_hours")
 
 
-def get_daily_attendance_list_query():
+def build_attendance_list_sort_filter(sort_by=None, sort_dir=None, column_filters=None):
+    """Return (order_by_sql, extra_where_sql, extra_params) for the list.
+
+    Sorting and column filters run in SQL so they cover every page, not just
+    the 20 rows on screen. Unknown columns are ignored.
+    """
+    order_by = "da.attendance_date DESC, da.daily_atten_id DESC"
+    if sort_by in _ATTENDANCE_LIST_COLUMNS:
+        direction = "ASC" if str(sort_dir).lower() == "asc" else "DESC"
+        order_by = f"{_ATTENDANCE_LIST_COLUMNS[sort_by]} {direction}, da.daily_atten_id {direction}"
+
+    extra_where, params = "", {}
+    column_filters = column_filters or {}
+    for field in _ATTENDANCE_TEXT_FILTERS:
+        value = (column_filters.get(field) or "").strip()
+        if value:
+            extra_where += f" AND {_ATTENDANCE_LIST_COLUMNS[field]} LIKE :f_{field}"
+            params[f"f_{field}"] = f"%{value}%"
+    for field in _ATTENDANCE_NUMBER_FILTERS:
+        value = (column_filters.get(field) or "").strip()
+        if value:
+            try:
+                params[f"f_{field}"] = float(value)
+            except ValueError:
+                raise HTTPException(status_code=400, detail=f"{field} must be a number")
+            extra_where += f" AND {_ATTENDANCE_LIST_COLUMNS[field]} = :f_{field}"
+    return order_by, extra_where, params
+
+
+def get_daily_attendance_count_query(extra_where: str = ""):
+    return text("SELECT COUNT(*) AS total" + _ATTENDANCE_LIST_FROM_WHERE + extra_where)
+
+
+def get_daily_attendance_list_query(
+    order_by: str = "da.attendance_date DESC, da.daily_atten_id DESC",
+    extra_where: str = "",
+):
     return text("""
         SELECT
             da.daily_atten_id,
@@ -123,8 +176,8 @@ def get_daily_attendance_list_query():
             TIME_FORMAT(""" + ENTRY_TIME_IST_SQL + """, '%H:%i:%s')  AS entry_time,
             TIME_FORMAT(da.exit_time, '%H:%i:%s')           AS exit_time,
             CAST(da.status_id AS UNSIGNED)                   AS status_id
-""" + _ATTENDANCE_LIST_FROM_WHERE + """
-        ORDER BY da.attendance_date DESC, da.daily_atten_id DESC
+""" + _ATTENDANCE_LIST_FROM_WHERE + extra_where + """
+        ORDER BY """ + order_by + """
         LIMIT :limit OFFSET :offset
     """)
 
@@ -501,8 +554,14 @@ def daily_attendance_list(
             "status_id": int(status_id) if status_id else None,
             "search": f"%{search}%" if search else None,
         }
-        total = db.execute(get_daily_attendance_count_query(), filters).scalar() or 0
-        rows = db.execute(get_daily_attendance_list_query(), {
+        qp = request.query_params
+        order_by, extra_where, extra_params = build_attendance_list_sort_filter(
+            qp.get("sort_by"), qp.get("sort_dir"),
+            {f: qp.get(f) for f in _ATTENDANCE_TEXT_FILTERS + _ATTENDANCE_NUMBER_FILTERS},
+        )
+        filters.update(extra_params)
+        total = db.execute(get_daily_attendance_count_query(extra_where), filters).scalar() or 0
+        rows = db.execute(get_daily_attendance_list_query(order_by, extra_where), {
             **filters,
             "limit": page_size,
             "offset": (page - 1) * page_size,
