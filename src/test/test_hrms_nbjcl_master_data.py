@@ -14,6 +14,7 @@ from sqlalchemy.sql import text
 
 from src.config.db import get_tenant_engine
 from src.hrms import nbjclMasterData as md
+from src.hrms.nbjclmd import common as cm
 
 USER = "19"
 
@@ -35,21 +36,21 @@ def test_scope_needs_the_nbjcl_branch():
 
 def test_value_checks_range_and_flags():
     num = ("num", 999.99, 2)
-    assert md._value({"x": "12.345"}, "x", num, 1) == 12.35
-    assert md._value({}, "x", num, 1) == 0
-    assert "between" in _fails(400, md._value, {"x": 1000}, "x", num, 1)
-    assert "between" in _fails(400, md._value, {"x": -1}, "x", num, 1)
-    assert md._value({"x": -5}, "x", num, 1, lo=-999.99) == -5
-    assert "number" in _fails(400, md._value, {"x": "abc"}, "x", num, 3)
-    assert md._value({"x": "y"}, "x", ("flag", 1, 0), 1) == "Y"
-    assert md._value({"x": 1}, "x", ("flag", 1, 0), 1) == "N"
+    assert cm._value({"x": "12.345"}, "x", num, 1) == 12.35
+    assert cm._value({}, "x", num, 1) == 0
+    assert "between" in _fails(400, cm._value, {"x": 1000}, "x", num, 1)
+    assert "between" in _fails(400, cm._value, {"x": -1}, "x", num, 1)
+    assert cm._value({"x": -5}, "x", num, 1, lo=-999.99) == -5
+    assert "number" in _fails(400, cm._value, {"x": "abc"}, "x", num, 3)
+    assert cm._value({"x": "y"}, "x", ("flag", 1, 0), 1) == "Y"
+    assert cm._value({"x": 1}, "x", ("flag", 1, 0), 1) == "N"
 
 
 def test_ids_refuse_blank_and_repeated_lines():
-    assert md._ids([{"id": "5"}, {"id": "6"}]) == ["5", "6"]
-    assert "at least one" in _fails(400, md._ids, [])
-    assert "line 1" in _fails(400, md._ids, [{"id": "5"}, {"id": "5"}])
-    assert "select" in _fails(400, md._ids, [{"id": ""}])
+    assert cm._ids([{"id": "5"}, {"id": "6"}]) == ["5", "6"]
+    assert "at least one" in _fails(400, cm._ids, [])
+    assert "line 1" in _fails(400, cm._ids, [{"id": "5"}, {"id": "5"}])
+    assert "select" in _fails(400, cm._ids, [{"id": ""}])
 
 
 def test_unknown_screen():
@@ -91,8 +92,10 @@ def test_every_screen_reads(db):
         assert isinstance(setup(db, CTX, {}, mode), dict)
         total, rows = lister(db, CTX, {"lim": 2, "off": 0, "q": None}, mode)
         assert total >= len(rows)
-        if rows:
-            key = {k: rows[0][k] for k in ("eff_date", "category", "group", "location", "dept") if k in rows[0]}
+        if rows and rows[0].get("eff_date", "-"):  # dept_vch lists never-rated dept/shift pairs without a date
+            key = {k: rows[0][k] for k in ("eff_date", "category", "group", "grade", "sub_group", "location", "dept", "shift",
+                                         "employee")
+                   if k in rows[0]}
             d = doc(db, CTX, key, mode)
             assert {"lines", "editable", "note"} <= set(d), name
 
@@ -104,14 +107,14 @@ def test_da_rate_follows_into_worker_rate_and_back(db):
     lines = [{**ln, "DA_Amt": ln["DA_Amt"] + 100} for ln in fill[:2]]
     eb = int(lines[0]["id"])
     before = _wr(db, eb)
-    assert "2" in md.da_save(db, CTX, {"eff_date": d, "category": cat, "lines": lines}, "setup", USER)
+    assert md.da_save(db, CTX, {"eff_date": d, "category": cat, "lines": lines}, "setup", USER) == "Data Saved Successfully"
     now = _wr(db, eb)
     assert (str(now.effective_date), now.da_rate, now.is_active) == (d, round(lines[0]["DA_Amt"], 2), 1)
     # the same employee can't get a second DA of that date, nor one dated earlier
-    assert "already has a DA rate" in _fails(400, md.da_save, db, CTX, {"eff_date": d, "lines": lines[:1]}, "update",
+    assert "already has a DA rate" in _fails(400, md.da_save, db, CTX, {"eff_date": d, "lines": lines[:1]}, "setup",
                                               USER)
     earlier = (date.fromisoformat(d) - timedelta(days=1)).isoformat()
-    assert "later DA" in _fails(400, md.da_save, db, CTX, {"eff_date": earlier, "category": cat, "lines": lines[:1]},
+    assert "Previous Eff.Date" in _fails(400, md.da_save, db, CTX, {"eff_date": earlier, "category": cat, "lines": lines[:1]},
                                 "setup", USER)
     md.da_save(db, CTX, {"eff_date": d, "category": cat, "lines": []}, "setup", USER)
     assert _wr(db, eb) == before
@@ -134,7 +137,8 @@ def test_wages_rate_follows_into_worker_rate_and_back(db):
 
 def test_masters_validate(db):
     wt = md.work_type_doc(db, CTX, {}, "")["lines"]
-    assert "used in Work Type Allocation" in _fails(400, md.work_type_save, db, CTX, {"lines": wt[:1]}, "", USER)
+    assert md.work_type_save(db, CTX, {"lines": wt[:1]}, "", USER) == "Data Saved."  # append-only: nothing removed
+    assert md.work_type_doc(db, CTX, {}, "")["lines"] == wt
     assert "already used" in _fails(400, md.work_type_save, db, CTX, {"lines": wt + wt[:1]}, "", USER)
     wa = md.work_alloc_doc(db, CTX, {}, "")["lines"]
     assert "already entered" in _fails(400, md.work_alloc_save, db, CTX, {"lines": wa + wa[:1]}, "", USER)

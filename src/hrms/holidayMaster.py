@@ -8,6 +8,13 @@ delete-and-reinsert, rows are kept by holiday_id — hrms_holiday_transactions
 only when no transaction uses it.
 
 New rows get holiday_type 1 (occasional) and status 3, like the migrated rows.
+
+Remarks (legacy HRemarks) live in holiday_master.remarks, added by
+dbqueries/migrations/holiday_master_remarks.sql. A tenant DB without the column
+still works: remarks read as "" and are not written.
+
+Messages follow legacy; the web's extra checks (date inside the year, repeated
+date, length) keep their own wording.
 """
 
 from datetime import date
@@ -21,6 +28,16 @@ from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
 
 router = APIRouter()
+
+SAVED = "Data Saved Successfully"
+
+
+def _has_remarks(db: Session) -> bool:
+    """holiday_master.remarks exists in this tenant DB (checked once per request)."""
+    return bool(db.execute(text("""
+        SELECT COUNT(*) FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = 'holiday_master' AND column_name = 'remarks'
+    """)).scalar())
 
 
 def _int_param(request: Request, name: str) -> int:
@@ -64,8 +81,10 @@ def holiday_year(
 ):
     """Holidays of one year; in_use = referenced by holiday transactions (can't be removed)."""
     try:
-        rows = db.execute(text("""
-            SELECT h.holiday_id, h.holiday_date, h.holiday,
+        has_remarks = _has_remarks(db)
+        remarks = "h.remarks" if has_remarks else "''"
+        rows = db.execute(text(f"""
+            SELECT h.holiday_id, h.holiday_date, h.holiday, {remarks} AS remarks,
                    EXISTS (SELECT 1 FROM hrms_holiday_transactions t WHERE t.holiday_id = h.holiday_id) in_use
             FROM holiday_master h
             WHERE h.branch_id = :b AND YEAR(h.holiday_date) = :y
@@ -73,9 +92,9 @@ def holiday_year(
         """), {"b": _int_param(request, "branch_id"), "y": _int_param(request, "year")}).fetchall()
         return {"data": [
             {"holiday_id": r.holiday_id, "holiday_date": r.holiday_date.isoformat(),
-             "holiday": r.holiday or "", "in_use": bool(r.in_use)}
+             "holiday": r.holiday or "", "remarks": r.remarks or "", "in_use": bool(r.in_use)}
             for r in rows
-        ]}
+        ], "has_remarks": has_remarks}
     except HTTPException:
         raise
     except Exception as e:
@@ -88,43 +107,56 @@ def holiday_year_save(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Save one year: body {branch_id, year, rows: [{holiday_id?, holiday_date, holiday}]}.
+    """Save one year: body {branch_id, year, rows: [{holiday_id?, holiday_date, holiday, remarks?}]}.
     Rows of the year missing from the body are deleted (refused when in use)."""
     try:
         body = parse_json_body(request)
         try:
-            b, year = int(body.get("branch_id")), int(body.get("year"))
+            b = int(body.get("branch_id"))
         except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="branch_id and year are required")
+            raise HTTPException(status_code=400, detail="branch_id is required")
+        try:
+            year = int(body.get("year"))
+        except (TypeError, ValueError):
+            year = 0
         if not 1900 <= year <= 2100:
-            raise HTTPException(status_code=400, detail="Enter year in correct format")
+            raise HTTPException(status_code=400, detail="Enter Year in Correct Format.")
         rows = body.get("rows") or []
+        if not rows:
+            raise HTTPException(status_code=400, detail="Kindly Enter atleast ONE Date and Event.")
 
         clean, seen = [], {}
         for i, r in enumerate(rows, 1):
             try:
                 d = date.fromisoformat(str(r.get("holiday_date") or ""))
             except ValueError:
-                raise HTTPException(status_code=400, detail=f"Please enter a valid date in line {i}")
+                raise HTTPException(status_code=400, detail=f"Please Enter valid Date in Line No - {i}")
             if d.year != year:
                 raise HTTPException(status_code=400, detail=f"Line {i}: date is not in {year}")
             name = str(r.get("holiday") or "").strip()
             if not name:
-                raise HTTPException(status_code=400, detail=f"Please enter the event in line {i}")
+                raise HTTPException(status_code=400, detail=f"Please Enter Event in Line No - {i}")
             if len(name) > 255:
                 raise HTTPException(status_code=400, detail=f"Line {i}: event is too long (max 255)")
+            note = str(r.get("remarks") or "").strip()
+            if len(note) > 255:
+                raise HTTPException(status_code=400, detail=f"Line {i}: remarks is too long (max 255)")
             if d in seen:
                 raise HTTPException(status_code=400, detail=f"Line {i}: {d:%d/%m/%Y} is already on line {seen[d]}")
             seen[d] = i
             hid = r.get("holiday_id")
-            clean.append((int(hid) if hid not in (None, "") else None, d, name))
+            try:
+                hid = int(hid) if hid not in (None, "") else None
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"Line {i}: invalid holiday_id")
+            clean.append((hid, d, name, note or None))
 
         existing = {r.holiday_id: r for r in db.execute(text("""
             SELECT h.holiday_id, EXISTS (SELECT 1 FROM hrms_holiday_transactions t
                                          WHERE t.holiday_id = h.holiday_id) in_use
             FROM holiday_master h WHERE h.branch_id = :b AND YEAR(h.holiday_date) = :y
         """), {"b": b, "y": year})}
-        kept = {hid for hid, _, _ in clean if hid is not None}
+        kept = {hid for hid, *_ in clean if hid is not None}
         unknown = kept - existing.keys()
         if unknown:
             raise HTTPException(status_code=400, detail="Some rows no longer exist — reload and try again")
@@ -138,20 +170,22 @@ def holiday_year_save(
         user = token_data.get("user_id") if token_data else None
         if removed:
             db.execute(text("DELETE FROM holiday_master WHERE holiday_id = :id"), [{"id": h} for h in removed])
-        for hid, d, name in clean:
+        has_remarks = _has_remarks(db)
+        ins_col, ins_val, upd = (", remarks", ", :note", ", remarks = :note") if has_remarks else ("", "", "")
+        for hid, d, name, note in clean:
             if hid is None:
-                db.execute(text("""
-                    INSERT INTO holiday_master (branch_id, holiday, holiday_date, holiday_type, updated_by, status)
-                    VALUES (:b, :name, :d, 1, :u, 3)
-                """), {"b": b, "name": name, "d": d, "u": user})
+                db.execute(text(f"""
+                    INSERT INTO holiday_master (branch_id, holiday, holiday_date, holiday_type, updated_by, status{ins_col})
+                    VALUES (:b, :name, :d, 1, :u, 3{ins_val})
+                """), {"b": b, "name": name, "d": d, "u": user, "note": note})
             else:
-                db.execute(text("""
+                db.execute(text(f"""
                     UPDATE holiday_master SET holiday = :name, holiday_date = :d, updated_by = :u,
-                           updated_date_time = NOW()
+                           updated_date_time = NOW(){upd}
                     WHERE holiday_id = :id
-                """), {"id": hid, "name": name, "d": d, "u": user})
+                """), {"id": hid, "name": name, "d": d, "u": user, "note": note})
         db.commit()
-        return {"message": f"{year}: {len(clean)} holiday(s) saved"}
+        return {"message": SAVED}
     except HTTPException:
         db.rollback()
         raise
