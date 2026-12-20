@@ -181,6 +181,7 @@ from src.hrms.winsomeWagesAdjustment import router as hrms_winsome_wages_adj_rou
 from src.hrms.winsomeLayoff import router as hrms_winsome_layoff_router
 from src.hrms.winsomePlCl import router as hrms_winsome_plcl_router
 from src.hrms.winsomeStaff import router as hrms_winsome_staff_router
+from src.hrms.nbjclMasterData import router as hrms_nbjcl_master_data_router
 from src.hrms.winsomePf import router as hrms_winsome_pf_router
 from src.hrms.staffSalaryProcess import router as hrms_staff_salary_process_router
 from src.common.attachments.router import router as attachments_router
@@ -399,6 +400,7 @@ app.include_router(hrms_winsome_wages_adj_router, prefix="/api/winsomeEntries", 
 app.include_router(hrms_winsome_layoff_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
 app.include_router(hrms_winsome_plcl_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
 app.include_router(hrms_winsome_staff_router, prefix="/api/winsomeStaff", tags=["hrms-winsome-staff"])
+app.include_router(hrms_nbjcl_master_data_router, prefix="/api/nbjclMasterData", tags=["hrms-nbjcl-master-data"])
 app.include_router(hrms_winsome_pf_router, prefix="/api/winsomePf", tags=["hrms-winsome-pf"])
 app.include_router(hrms_staff_salary_process_router, prefix="/api/hrms", tags=["hrms-staff-salary-process"])
 
