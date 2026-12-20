@@ -21,6 +21,7 @@ from src.authorization.query import validate_subdomain_query
 from src.config.db import default_engine, extract_subdomain_from_request
 from datetime import datetime
 import jwt
+import time
 
 from src.authorization.models import LoginRequest
 common_router = APIRouter()
@@ -260,6 +261,75 @@ def protected_route(request: Request, authorization: str = Header(None)):
     token = authorization.split(" ")[1]
     username = decode_access_token(token)  # Decode the token to get the username
     return {"message": f"Hello, {username}"}
+
+@common_router.post("/logout")
+def logout(response: Response):
+    """Clear the auth cookies so the session cannot be silently refreshed.
+
+    access_token and portal_permission_token are httpOnly, so the browser
+    cannot remove them from JavaScript; the frontend calls this on manual
+    logout, on idle timeout and when an API reports the session expired.
+    No auth dependency: an expired session must still be able to log out.
+    """
+    from src.config.cookies import cookie_settings
+
+    cs = cookie_settings()
+    attrs = {"path": "/", "secure": cs["secure"], "httponly": True, "samesite": cs["samesite"].lower()}
+    for name in ("access_token", "portal_permission_token", "refresh_token"):
+        response.delete_cookie(key=name, domain=cs["domain"], **attrs)
+        if cs["domain"]:
+            # Also drop any host-only copy left from a pre-COOKIE_DOMAIN login.
+            response.delete_cookie(key=name, **attrs)
+    return {"data": {"ok": True}}
+
+
+KEEPALIVE_RENEW_SECONDS = 10 * 60
+
+
+@common_router.get("/keepalive")
+def keepalive(request: Request, response: Response):
+    """Keep an ACTIVE user's session alive.
+
+    The frontend calls this every few minutes while the user is using the
+    page. Many endpoints use verify_access_token, which does not refresh, so
+    the access token is renewed here before it expires (when under 10 minutes
+    remain) and refreshed from the stored refresh token if it already has.
+    An idle user stops calling this, and the frontend logs them out.
+    """
+    access_token = request.cookies.get("access_token")
+    if not access_token:
+        raise HTTPException(status_code=403, detail="No access token cookie provided")
+    try:
+        payload = jwt.decode(access_token, SECRET_KEY, algorithms=[ALGORITHM])
+    except jwt.ExpiredSignatureError:
+        # Refreshes from the stored refresh token (401 if that is gone/expired).
+        get_current_user_with_refresh(request, response, access_token)
+        return {"data": {"ok": True, "renewed": True}}
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail="Invalid token") from exc
+
+    if payload.get("user_id") is None:
+        raise HTTPException(status_code=401, detail="Invalid token payload")
+
+    remaining = payload.get("exp", 0) - time.time()
+    if remaining > KEEPALIVE_RENEW_SECONDS:
+        return {"data": {"ok": True, "renewed": False}}
+
+    from src.config.cookies import cookie_settings
+
+    claims = {k: v for k, v in payload.items() if k not in ("exp", "iat", "nbf")}
+    cs = cookie_settings()
+    response.set_cookie(
+        key="access_token",
+        value=create_access_token(claims),
+        httponly=True,
+        secure=cs["secure"],
+        samesite=cs["samesite"],
+        path="/",
+        domain=cs["domain"],
+    )
+    return {"data": {"ok": True, "renewed": True}}
+
 
 @common_router.get("/verify-session")
 def verify_session(request: Request):

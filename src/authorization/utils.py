@@ -164,6 +164,10 @@ def get_current_user_with_refresh(
         token_payload = {"user_id": user_id}
         if token_type:
             token_payload["type"] = token_type
+        # Keep the console org binding so verify-session can still check it.
+        for claim in ("con_org_id", "subdomain"):
+            if payload.get(claim) is not None:
+                token_payload[claim] = payload[claim]
 
         new_access_token = create_access_token(token_payload)
         cookie_settings = _refresh_cookie_settings()
