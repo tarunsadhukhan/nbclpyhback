@@ -595,7 +595,7 @@ async def get_full_attendance_report(
 ):
     """
     Full attendance (legacy 603): daily_attendance detail rows with decoded
-    source (Manual/Facial/Logs), type (Regular/OT/Cash) and remarks.
+    source (Manual/Facial/Logs), type (Duty/OT/Voucher) and remarks.
 
     Query params: co_id (required), date_from, date_to (required),
     branch_id (optional).

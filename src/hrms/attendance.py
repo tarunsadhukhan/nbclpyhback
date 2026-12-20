@@ -300,7 +300,7 @@ def _check_leave_conflict(db: Session, eb_id, attendance_date, attendance_type):
     """Block attendance that collides with a leave on the same date.
 
     `vw_leave_dates` has one row per employee per leave date. Rule:
-      - payable = 'Y' (paid leave): the day is already paid, so only Cash / OT
+      - payable = 'Y' (paid leave): the day is already paid, so only Voucher / OT
         attendance is allowed — a Regular ('R') mark would double-pay the day.
       - otherwise (unpaid leave): no attendance may be saved for that date.
     """
@@ -318,7 +318,7 @@ def _check_leave_conflict(db: Session, eb_id, attendance_date, attendance_type):
         if att_type == "R":
             raise HTTPException(
                 status_code=400,
-                detail="Employee is on paid leave on this date — only Cash or "
+                detail="Employee is on paid leave on this date — only Voucher or "
                        "Over Time attendance is allowed, not Duty",
             )
     else:

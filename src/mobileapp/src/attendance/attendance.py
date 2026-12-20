@@ -134,7 +134,7 @@ def _leave_conflict(cursor, eb_id, att_date, att_type):
         return ("Employee is on unpaid leave on this date — only Over Time "
                 "attendance is allowed")
     if t == 'R':
-        return ("Employee is on leave on this date — only Cash or "
+        return ("Employee is on leave on this date — only Voucher or "
                 "Over Time attendance is allowed, not Regular")
     return None
 

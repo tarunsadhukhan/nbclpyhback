@@ -507,7 +507,7 @@ def get_bank_statement_query():
 def get_full_attendance_query():
     """
     Full attendance (legacy report 603): flat daily_attendance detail rows with
-    decoded attendance source (Manual/Facial/Logs) and type (Regular/OT/Cash).
+    decoded attendance source (Manual/Facial/Logs) and type (Duty/OT/Voucher).
 
     Parameters:
         :co_id (int) - required
@@ -533,7 +533,7 @@ def get_full_attendance_query():
              WHEN da.attendance_source = 'P' THEN 'Logs'
              ELSE COALESCE(da.attendance_source, '') END AS source,
         CASE da.attendance_type WHEN 'R' THEN 'Duty' WHEN 'O' THEN 'OT'
-             WHEN 'C' THEN 'Cash' ELSE COALESCE(da.attendance_type, '') END AS att_type,
+             WHEN 'C' THEN 'Voucher' ELSE COALESCE(da.attendance_type, '') END AS att_type,
         sm.status_name,
         da.remarks
     FROM daily_attendance AS da
