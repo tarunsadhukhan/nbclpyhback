@@ -250,7 +250,7 @@ def get_attendance_setup_query():
         SELECT 'sub_departments',
                sd.sub_dept_id,
                CONCAT(sd.sub_dept_desc, ' (', COALESCE(d.dept_desc, ''), ')'),
-               NULL, NULL, NULL
+               CAST(d.Worker_staff AS CHAR), sd.sub_dept_code, NULL
         FROM sub_dept_mst sd
         LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
         WHERE (:branch_id IS NULL OR d.branch_id = :branch_id)
@@ -1027,7 +1027,10 @@ def attendance_create_setup(
                     "working_hours": float(m["extra3"]) if m["extra3"] else 0,
                 })
             else:
-                sub_departments.append({"sub_dept_id": int(m["id"]), "sub_dept_desc": m["name"]})
+                # worker_staff (dept_mst.Worker_staff): 1 = workmen department, 2 = staff
+                sub_departments.append({"sub_dept_id": int(m["id"]), "sub_dept_desc": m["name"],
+                                        "worker_staff": int(m["extra1"]) if m["extra1"] else None,
+                                        "sub_dept_code": (m["extra2"] or "").strip()})
 
         return {"data": {"spells": spells, "sub_departments": sub_departments}}
     except HTTPException:
