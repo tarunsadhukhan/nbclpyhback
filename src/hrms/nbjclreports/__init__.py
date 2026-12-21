@@ -13,11 +13,13 @@ legacy group and report names). A spec:
               "thisYear" | "lastYear" (current / last ended April-March year)
     max_days  longest allowed From..To range (default 400)
     extra     None or {"label": str, "options": [{"value", "label"}] or callable(db, branch_id) -> that list}
+    inputs    optional [{"name", "label"}]: numbers typed on the page, sent as query parameters of those
+              names; build is then called with inputs={name: float}
     build     build(db, branch_id, from_date, to_date, extra) -> (columns, rows[, download])
 
 columns / rows use nbjclAttendanceReports' _col / _num / _layout: rows are display-ordered dicts (group
 headers, details, Total / Grand Total). `download` = {"filename", "text"} offers a file (pay slips for the
-pre-printed stationery) beside the grid.
+pre-printed stationery) beside the grid; {"filename", "base64", "mime"} offers a binary file (an .xlsx).
 """
 import logging
 from datetime import date, datetime
@@ -68,7 +70,8 @@ def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label:
             if extra:
                 opts = extra["options"](db, int(branch_id)) if callable(extra["options"]) else extra["options"]
                 extra = {"label": extra["label"], "options": [{"value": "", "label": "All"}, *opts]}
-            out[k] = {"title": v["title"], "dates": v["dates"], "span": v.get("span", "fortnight"), "extra": extra}
+            out[k] = {"title": v["title"], "dates": v["dates"], "span": v.get("span", "fortnight"), "extra": extra,
+                      "inputs": v.get("inputs")}
         return {"data": out}
 
     @router.get(f"{base}/{{group}}/{{report}}", name=f"{label}_report")
@@ -98,8 +101,17 @@ def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label:
             raise HTTPException(status_code=400, detail="From date is after To date")
         if (t - f).days > spec.get("max_days", 400):
             raise HTTPException(status_code=400, detail=f"Select a period of {spec.get('max_days', 400)} days or less")
+        kwargs = {}
+        if spec.get("inputs"):
+            kwargs["inputs"] = {}
+            for i in spec["inputs"]:
+                raw = (request.query_params.get(i["name"]) or "").strip()
+                try:
+                    kwargs["inputs"][i["name"]] = float(raw) if raw else 0.0
+                except ValueError:
+                    raise HTTPException(status_code=400, detail=f"{i['label']} must be a number")
         try:
-            built = spec["build"](db, int(branch_id), f, t, (extra or "").strip())
+            built = spec["build"](db, int(branch_id), f, t, (extra or "").strip(), **kwargs)
         except HTTPException:
             raise
         except Exception as e:  # noqa: BLE001 — surfaced to the page

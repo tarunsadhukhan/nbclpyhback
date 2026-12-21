@@ -50,7 +50,7 @@ def _atten(db, b, f, t, shift: str = "") -> list[dict]:
                     ELSE UPPER(IFNULL(da.attendance_type, '')) END AS work_type,
                IFNULL(da.spell_hours, 0) AS shift_hr, IFNULL(da.idle_hours, 0) AS gp_hr,
                IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr,
-               IF(da.attendance_source = 'M', 'Y', 'N') AS manual
+               IF(da.attendance_source = 'M', 'Y', 'N') AS manual, IFNULL(us.name, '') AS userid
         FROM daily_attendance da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
@@ -63,12 +63,14 @@ def _atten(db, b, f, t, shift: str = "") -> list[dict]:
         LEFT JOIN spell_mst sp ON sp.spell_id = da.spell_id
         LEFT JOIN shift_mst sh ON sh.shift_id = sp.shift_id
         LEFT JOIN branch_mst br ON br.branch_id = da.branch_id
+        LEFT JOIN user_mst us ON us.user_id = da.created_by
         WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND da.is_active = 1
           AND CAST(da.status_id AS UNSIGNED) = 3 AND (:s = '' OR sp.spell_code = :s)
         ORDER BY da.attendance_date, da.daily_atten_id""", args)
     for r in out:
         r["odpt"] = bool(r["odpt"])
-        r["mch1"] = (mech.get(r["ID"]) or "").split(",")[0]
+        codes = (mech.get(r["ID"]) or "").split(",")
+        r["mch1"], r["mch2"] = codes[0], (codes[1] if len(codes) > 1 else "")
         # legacy head count: 1, or 0 when the whole shift went on gate pass
         r["head"] = 0.0 if (r["gp_hr"] and r["gp_hr"] == r["shift_hr"]) else 1.0
     return out

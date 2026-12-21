@@ -13,13 +13,13 @@ so each report is the legacy Crystal command / RPT_* procedure translated to MyS
 from fastapi import APIRouter
 
 from src.hrms.nbjclreports import mount_reports
-from src.hrms.winsomereports import attendance, excel, leave, loans, pf, provident, registration, staff, wages
+from src.hrms.winsomereports import attendance, excel, hands_ho, leave, loans, pf, provident, registration, staff, wages
 
 router = APIRouter()
 
 REPORTS: dict[str, dict] = {
     f"{group}/{key}": spec
-    for module in (attendance, registration, wages, loans, pf, leave, excel, staff, provident)
+    for module in (attendance, hands_ho, registration, wages, loans, pf, leave, excel, staff, provident)
     for group, specs in module.REPORTS.items()
     for key, spec in specs.items()
 }
