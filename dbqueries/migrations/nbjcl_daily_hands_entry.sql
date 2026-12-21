@@ -65,3 +65,17 @@ SELECT rm.role_id, n.menu_id, rm.access_type_id, 4, NOW()
   JOIN menu_mst a ON a.menu_id = rm.menu_id AND a.menu_path = 'hrms/attendanceCalendar'
   JOIN menu_mst n ON n.menu_path = 'hrms/dailyHandsEntry'
  WHERE NOT EXISTS (SELECT 1 FROM role_menu_map x WHERE x.role_id = rm.role_id AND x.menu_id = n.menu_id);
+
+-- ── Sidebar position (applied to nbjcl 2026-12-21, after the above) ─────────
+-- The portal sidebar lists a role's menus in role_menu_map.role_menu_mapping_id order (get_portal_user_menus
+-- has no ORDER BY), so the new mapping (largest id) landed last under HRMS. The HRMS siblings after
+-- Attendance Calendar got new ids above it, keeping their own order; nothing references these ids.
+-- Old -> new role_menu_mapping_id (role: menu):
+--   13: HRMS Reports 8671->9019, Attendance Open Close 8691->9020, Gate Pass/Corrections 8714->9021,
+--       NBJCL Reports 8722->9022, NBJCL Query Manager 8889->9023
+--   21: HRMS Reports 4368->9024, NBJCL Reports 8829->9025
+--   28: HRMS Reports 5032->9026, NBJCL Reports 8831->9027
+--   35: HRMS Reports 8469->9028, Gate Pass/Corrections 8511->9029, NBJCL Reports 8519->9030,
+--       NBJCL Query Manager 8888->9031
+-- Rollback: UPDATE role_menu_map SET role_menu_mapping_id = <old> WHERE role_menu_mapping_id = <new>; per pair.
+-- The menu was later renamed by hand to 'Daily Other Hands Entry' (path unchanged).
