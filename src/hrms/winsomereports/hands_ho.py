@@ -1,15 +1,18 @@
 """Winsome Reports > Attendance Register > Hands Summary Report HO.
 
 Follows the head-office workbook "Hands Summary Report HO.xlsx" (docs/), which has three sheets:
-  sum  hands per worked department x employee category x Duty / OT / VCH, the TOTAL columns,
+  sum  hands per worked department x employee category x Duty / VCH (OT in Duty), the TOTAL columns,
        Total-Hnds (Duty + VCH) and Hnds/M.T. (Total-Hnds / weaving production), "Total Mill Hands",
        the production and staff figures typed on the page, and the total hours (hands x 8);
   det  every attendance row of the day in the legacy AttendanceReport columns;
   ocp  per department, hands per occupation x category.
-The page shows the "sum" table; the download is the three-sheet workbook.
+The page shows the "sum" table; the download is the three-sheet workbook. The typed figures are saved per
+branch and date (hands_summary_ho_input) when the report runs with any box filled, and are used, and put
+back in the boxes, when it runs with all boxes empty.
 
 Hands = work hours (working - idle) / 8 of the approved web attendance (daily_attendance, via _atten), as
-the workbook's ocp cells (=16/8). Work type DUTY = attendance type R, OT = O, anything else = VCH.
+the workbook's ocp cells (=16/8). Duty = attendance types R and O (OT shows in Duty: the workbook's OT
+column is left out), VCH = anything else.
 The workbook is North Brook's: its 01-Permanent ... 15-LPF columns become Winsome's categories (fixed
 CATEGORIES first, then any other category met that day) and its godown rows, godown hands and
 5 No. Gdn production are left out (Winsome has no godowns). Production, loom run and staff counts are
@@ -28,7 +31,10 @@ from src.hrms.winsomereports._common import _col, _num, spec
 from src.hrms.winsomereports.attendance import _atten
 
 CATEGORIES = ("PERMANENT", "SPECIAL BADLI", "CASUAL-1", "CASUAL-2", "CASUAL-3", "RETIRE", "OUTSIDER")
-WORK_TYPES = (("duty", "Duty"), ("ot", "OT"), ("vch", "VCH"))
+# OT hours count in the Duty column (user, 2026-12-21: "duty and ot will show in duty col only"); the
+# workbook's OT column is left out.
+WORK_TYPES = (("duty", "Duty"), ("vch", "VCH"))
+N = len(WORK_TYPES)  # columns per category
 # (name, label) of the figures typed on the page; production in M.T.
 PRODUCTION = (("loom_run", "Loom Run"), ("weaving_prod", "Weaving Production (M.T.)"),
               ("spg_warp", "Spinning Prod: WARP"), ("spg_weft", "Spinning Prod: WEFT"))
@@ -39,7 +45,7 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _wt(work_type: str) -> str:
-    return {"DUTY": "duty", "OT": "ot"}.get(work_type, "vch")
+    return "duty" if work_type in ("DUTY", "OT") else "vch"
 
 
 def _cat(r) -> str:
@@ -74,22 +80,45 @@ def _f(inputs: dict, name: str) -> float:
     return float(inputs.get(name) or 0)
 
 
+NAMES = [i["name"] for i in INPUTS]
+
+
+def load_inputs(db, b, t, names=NAMES) -> dict:
+    """Saved figures of the date ({} when none are saved). `names` = the report's input names (table columns)."""
+    r = db.execute(text(f"SELECT {', '.join(names)} FROM hands_summary_ho_input "
+                        "WHERE branch_id = :b AND entry_date = :t"), {"b": b, "t": t}).mappings().first()
+    return {n: (float(r[n]) if r[n] is not None else None) for n in names} if r else {}
+
+
+def save_inputs(db, b, t, inputs: dict, names=NAMES) -> None:
+    """Store the figures typed for the date, replacing what was saved (an empty box saves as empty)."""
+    vals = {n: inputs.get(n) for n in names}
+    db.execute(text(f"""
+        INSERT INTO hands_summary_ho_input (branch_id, entry_date, {', '.join(names)})
+        VALUES (:b, :t, {', '.join(':' + n for n in names)})
+        ON DUPLICATE KEY UPDATE {', '.join(f'{n} = VALUES({n})' for n in names)}"""), {"b": b, "t": t, **vals})
+    db.commit()
+
+
 # ─── Screen ────────────────────────────────────────────────────────────────
 
 
 def hands_summary_ho(db, b, f, t, extra, inputs=None):
-    inputs = inputs or {}
+    if inputs:
+        save_inputs(db, b, t, inputs)
+    else:
+        inputs = load_inputs(db, b, t)
     rows, cats, depts = _data(db, b, t)
     summ = _summary(rows, cats, depts)
     keys = {c: f"c{i}" for i, c in enumerate(cats)}
     wvg = _f(inputs, "weaving_prod")
 
     def per_mt(v):
-        return round(v / wvg, 3) if wvg else None
+        return round(v / wvg, 2) if wvg else None  # hands per M.T.: 2 decimals
 
     def line(label, cells):
         d = {"dept": label}
-        tot = dict.fromkeys(("duty", "ot", "vch"), 0.0)
+        tot = dict.fromkeys((w for w, _ in WORK_TYPES), 0.0)
         for c in cats:
             for w, _ in WORK_TYPES:
                 v = cells.get((c, w), 0.0)
@@ -132,10 +161,11 @@ def hands_summary_ho(db, b, f, t, extra, inputs=None):
     for c in cats + ["TOTAL"]:
         p = "t" if c == "TOTAL" else keys[c]
         cols += [{**_num(f"{p}_{w}", h, 70), "group": c} for w, h in WORK_TYPES]
-    cols += [_num("hands", "Total-Hnds", 100), {**_num("per_mt", "Hnds/M.T.", 100), "decimals": 3}]
+    cols += [_num("hands", "Total-Hnds", 100), {**_num("per_mt", "Hnds/M.T.", 100), "decimals": 2}]
     company = _company(db, b)
     return cols, out, {"filename": f"Hands Summary Report HO {t:%d-%m-%Y}.xlsx", "mime": XLSX,
-                       "base64": _workbook(company, t, rows, cats, depts, summ, inputs)}
+                       "base64": _workbook(company, t, rows, cats, depts, summ, inputs)}, \
+        {n: inputs.get(n) for n in NAMES}
 
 
 def _company(db, b) -> str:
@@ -161,16 +191,16 @@ def _box(ws, r1, c1, r2, c2):
 def _sheet_sum(ws, company, t, cats, depts, summ, inputs):
     L = get_column_letter
     ncat = len(cats)
-    td = 2 + 3 * ncat                      # first TOTAL column (Duty)
-    hc, pc = td + 3, td + 4                 # Total-Hnds, Hnds/M.T.
+    td = 2 + N * ncat                      # first TOTAL column (Duty)
+    hc, pc = td + N, td + N + 1             # Total-Hnds, Hnds/M.T.
     ws["A2"], ws["A3"], ws["A4"] = company, "HANDS SUMMARY REPORT", t.strftime("%d/%m/%Y")
     for a in ("A2", "A3", "A4"):
         ws[a].font = BOLD
     ws.merge_cells("A5:A6")
     ws["A5"] = "Department"
     for i, c in enumerate(cats + ["TOTAL"]):
-        col = 2 + 3 * i
-        ws.merge_cells(start_row=5, start_column=col, end_row=5, end_column=col + 2)
+        col = 2 + N * i
+        ws.merge_cells(start_row=5, start_column=col, end_row=5, end_column=col + N - 1)
         ws.cell(5, col, c)
         for j, (_, h) in enumerate(WORK_TYPES):
             ws.cell(6, col + j, h)
@@ -189,11 +219,11 @@ def _sheet_sum(ws, company, t, cats, depts, summ, inputs):
     wvg_cell = f"$B${blk + 1}"
 
     def row_formulas(r):
-        for j in range(3):
-            parts = "+".join(f"{L(2 + 3 * i + j)}{r}" for i in range(ncat))
+        for j in range(N):
+            parts = "+".join(f"{L(2 + N * i + j)}{r}" for i in range(ncat))
             ws.cell(r, td + j, f"={parts}")
-        ws.cell(r, hc, f"={L(td)}{r}+{L(td + 2)}{r}")
-        ws.cell(r, pc, f"=IFERROR({L(hc)}{r}/{wvg_cell},0)")
+        ws.cell(r, hc, "=" + "+".join(f"{L(td + j)}{r}" for j in range(N)))
+        ws.cell(r, pc, f"=IFERROR(ROUND({L(hc)}{r}/{wvg_cell},2),0)")
 
     for k, (code, name) in enumerate(depts):
         r = first + k
@@ -202,14 +232,14 @@ def _sheet_sum(ws, company, t, cats, depts, summ, inputs):
             for j, (w, _) in enumerate(WORK_TYPES):
                 v = summ[code].get((c, w))
                 if v:
-                    ws.cell(r, 2 + 3 * i + j, round(v, 3))
+                    ws.cell(r, 2 + N * i + j, round(v, 3))
         row_formulas(r)
     ws.cell(total_row, 1, "Total Mill Hands").font = BOLD
     ws.cell(hours_row, 1, "Mill Hands Total Hours").font = BOLD
     for col in range(2, pc):
         ws.cell(total_row, col, f"=SUM({L(col)}{first}:{L(col)}{last})").font = BOLD
         ws.cell(hours_row, col, f"={L(col)}{total_row}*8")
-    ws.cell(total_row, pc, f"=IFERROR({L(hc)}{total_row}/{wvg_cell},0)").font = BOLD
+    ws.cell(total_row, pc, f"=IFERROR(ROUND({L(hc)}{total_row}/{wvg_cell},2),0)").font = BOLD
     _box(ws, 5, 1, hours_row, pc)
 
     # left block: production (typed on the page)
@@ -221,23 +251,26 @@ def _sheet_sum(ws, company, t, cats, depts, summ, inputs):
     # right block: workman and staff hands, as the workbook's AK:AP block
     right = [("Tot WrkmanHnds..", f"={L(hc)}{total_row}")] + [(label, f(n)) for n, label in STAFF]
     total_hands_row = blk + len(right)
-    right.append(("Total Hands", f"=SUM({L(td + 2)}{blk}:{L(td + 2)}{total_hands_row - 1})"))
+    right.append(("Total Hands", f"=SUM({L(td + N - 1)}{blk}:{L(td + N - 1)}{total_hands_row - 1})"))
     for k, (label, v) in enumerate(left):
         ws.cell(blk + k, 1, label)
         if v is not None:
             ws.cell(blk + k, 2, v)
-    ws.cell(blk + 2, 2, f"={L(td + 2)}{total_hands_row}")
-    ws.cell(blk + 3, 2, f"=IFERROR(B{blk + 2}/B{blk + 1},0)")
+    ws.cell(blk + 2, 2, f"={L(td + N - 1)}{total_hands_row}")
+    ws.cell(blk + 3, 2, f"=IFERROR(ROUND(B{blk + 2}/B{blk + 1},2),0)")
     for k, (label, v) in enumerate(right):
         r = blk + k
-        ws.merge_cells(start_row=r, start_column=td, end_row=r, end_column=td + 1)
-        ws.cell(r, td, label)
-        ws.cell(r, td + 2, v)
-        ws.cell(r, hc, f"={L(td + 2)}{r}")
-        ws.cell(r, pc, f"=IFERROR({L(hc)}{r}/{wvg_cell},0)")
-    ws.cell(total_hands_row, td).font = BOLD
+        ws.merge_cells(start_row=r, start_column=td - 1, end_row=r, end_column=td)
+        ws.cell(r, td - 1, label)
+        ws.cell(r, td + N - 1, v)
+        ws.cell(r, hc, f"={L(td + N - 1)}{r}")
+        ws.cell(r, pc, f"=IFERROR(ROUND({L(hc)}{r}/{wvg_cell},2),0)")
+    ws.cell(total_hands_row, td - 1).font = BOLD
     ws.cell(blk + 3, 1).font = BOLD
 
+    for row in range(7, ws.max_row + 1):  # hands per M.T.: 2 decimals
+        ws.cell(row, pc).number_format = "0.00"
+    ws.cell(blk + 3, 2).number_format = "0.00"
     ws.column_dimensions["A"].width = 26
     for col in range(2, pc + 1):
         ws.column_dimensions[L(col)].width = 8
@@ -276,10 +309,14 @@ def _sheet_det(ws, rows):
     ws.freeze_panes = "B3"
 
 
-def _sheet_ocp(ws, company, t, rows, depts):
+def _sheet_ocp(ws, company, t, rows, depts, cat_of=None, cat_order=None):
+    """Per department (in `depts` order), hands per occupation x category; categories = those met in the rows,
+    in `cat_order` order (default: CATEGORIES first, then by name). cat_of(row) = the row's category."""
     L = get_column_letter
-    cats = list(CATEGORIES) + sorted({_cat(r) for r in rows} - set(CATEGORIES))
-    cats = [c for c in cats if any(_cat(r) == c for r in rows)]
+    cat_of = cat_of or _cat
+    met = {cat_of(r) for r in rows}
+    cats = sorted(met, key=cat_order) if cat_order else \
+        [c for c in CATEGORIES if c in met] + sorted(met - set(CATEGORIES))
     ws["A1"], ws["A2"] = company, f"DATE :{t:%d/%m/%Y}"
     ws["A1"].font = ws["A2"].font = BOLD
     tc = 3 + len(cats)  # TOTAL column
@@ -298,7 +335,7 @@ def _sheet_ocp(ws, company, t, rows, depts):
         ocps: dict = {}
         for x in mine:
             line = ocps.setdefault((str(x["ocp"]), x["oname"]), {})
-            line[_cat(x)] = line.get(_cat(x), 0.0) + x["work_hr"]
+            line[cat_of(x)] = line.get(cat_of(x), 0.0) + x["work_hr"]
         top = r
         for (ocp, oname), line in sorted(ocps.items(), key=lambda kv: (int(kv[0][0]) if kv[0][0].isdigit() else 0, kv[0][1])):
             ws.cell(r, 1, int(ocp) if ocp.isdigit() else ocp)
@@ -333,5 +370,5 @@ def _workbook(company, t, rows, cats, depts, summ, inputs) -> str:
 
 REPORTS = {"attendanceRegister": {
     "handsSummaryReportHo": spec("Hands Summary Report HO", hands_summary_ho, dates="single", span="day",
-                                 inputs=INPUTS),
+                                 inputs=INPUTS, load_inputs=load_inputs, save_inputs=save_inputs),
 }}

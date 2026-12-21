@@ -34,10 +34,13 @@ def _db():
     return db
 
 
-def _run(inputs=None):
+def _run(inputs=None, saved=None):
     db = _db()
-    with patch.object(ho, "_atten", return_value=ROWS), patch.object(ho, "_company", return_value="WINSOME"):
-        return ho.hands_summary_ho(db, 110, date(2026, 12, 19), date(2026, 12, 19), "", inputs=inputs)
+    with patch.object(ho, "_atten", return_value=ROWS), patch.object(ho, "_company", return_value="WINSOME"), \
+            patch.object(ho, "save_inputs") as save, patch.object(ho, "load_inputs", return_value=saved or {}):
+        out = ho.hands_summary_ho(db, 110, date(2026, 12, 19), date(2026, 12, 19), "", inputs=inputs)
+    _run.save = save
+    return out[:3]
 
 
 def test_registered_with_inputs():
@@ -51,15 +54,17 @@ def test_summary_rows():
     by = {r["dept"]: r for r in rows if r.get("dept")}
     assert [r["dept"] for r in rows[:3]] == ["11-BATCHING", "31-ENGINEERING", "33-WORKSHOP"]
     eng = by["31-ENGINEERING"]
-    # PERMANENT = c0, CASUAL-1 = c2; OT is not in Total-Hnds
-    assert (eng["c0_duty"], eng["c0_ot"], eng["c2_vch"]) == (1.0, 0.5, 1.0)
-    assert (eng["t_duty"], eng["t_ot"], eng["t_vch"], eng["hands"], eng["per_mt"]) == (1.0, 0.5, 1.0, 2.0, 0.2)
+    # PERMANENT = c0, CASUAL-1 = c2; OT counts in Duty and there is no OT column
+    assert (eng["c0_duty"], eng["c2_vch"]) == (1.5, 1.0) and "c0_ot" not in eng and "t_ot" not in eng
+    assert (eng["t_duty"], eng["t_vch"], eng["hands"], eng["per_mt"]) == (1.5, 1.0, 2.5, 0.25)
+    assert next(c for c in cols if c["field"] == "per_mt")["decimals"] == 2
+    assert not [c for c in cols if c["headerName"] == "OT"]
     fix = next(c for c in cols if c.get("group") == "FIX RATED")
     assert fix["headerName"] == "Duty" and by["33-WORKSHOP"][fix["field"]] == 1.0
-    assert by["Total Mill Hands"]["hands"] == 3.0
-    assert by["Mill Hands Total Hours"]["hands"] == 24.0
-    assert by["Total Hands"]["hands"] == 8.0
-    assert by["HANDS PER M.T."]["hands"] == 0.8
+    assert by["Total Mill Hands"]["hands"] == 3.5
+    assert by["Mill Hands Total Hours"]["hands"] == 28.0
+    assert by["Total Hands"]["hands"] == 8.5
+    assert by["HANDS PER M.T."]["hands"] == 0.85
     assert by["Total Spg Prod"]["hands"] == 3.0
 
 
@@ -97,3 +102,34 @@ def test_bad_input_is_refused():
     finally:
         app.dependency_overrides.clear()
     assert r.status_code == 400 and "Staff" in r.json()["detail"]
+
+
+def test_typed_figures_are_saved_and_returned():
+    db = _db()
+    with patch.object(ho, "_atten", return_value=ROWS), patch.object(ho, "_company", return_value="W"), \
+            patch.object(ho, "save_inputs") as save, patch.object(ho, "load_inputs") as load:
+        out = ho.hands_summary_ho(db, 110, date(2026, 12, 19), date(2026, 12, 19), "", inputs={"staff": 5.0})
+    save.assert_called_once_with(db, 110, date(2026, 12, 19), {"staff": 5.0})
+    load.assert_not_called()
+    assert out[3]["staff"] == 5.0 and out[3]["clerk"] is None
+
+
+def test_empty_boxes_use_the_saved_figures():
+    db = _db()
+    saved = {"weaving_prod": 10.0, "staff": 5.0}
+    with patch.object(ho, "_atten", return_value=ROWS), patch.object(ho, "_company", return_value="W"), \
+            patch.object(ho, "save_inputs") as save, patch.object(ho, "load_inputs", return_value=saved):
+        cols, rows, dl, used = ho.hands_summary_ho(db, 110, date(2026, 12, 19), date(2026, 12, 19), "", inputs={})
+    save.assert_not_called()
+    assert used["weaving_prod"] == 10.0
+    assert next(r for r in rows if r.get("dept") == "Total Hands")["hands"] == 8.5
+
+
+def test_save_and_load_sql():
+    db = MagicMock()
+    ho.save_inputs(db, 110, date(2026, 12, 19), {"staff": 5.0})
+    sql, args = str(db.execute.call_args.args[0]), db.execute.call_args.args[1]
+    assert "ON DUPLICATE KEY UPDATE" in sql and args["staff"] == 5.0 and args["clerk"] is None
+    db.commit.assert_called_once()
+    db.execute.return_value.mappings.return_value.first.return_value = None
+    assert ho.load_inputs(db, 110, date(2026, 12, 19)) == {}

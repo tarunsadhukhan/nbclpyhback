@@ -1,7 +1,7 @@
 from datetime import datetime
 from decimal import Decimal
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
-from sqlalchemy import Integer, String, BigInteger, Date, DateTime, Float, Boolean, TIMESTAMP, DECIMAL, LargeBinary, func, Computed
+from sqlalchemy import Integer, String, BigInteger, Date, DateTime, Float, Boolean, TIMESTAMP, DECIMAL, LargeBinary, func, Computed, Double, UniqueConstraint
 
 class Base(DeclarativeBase):
 	pass
@@ -1114,3 +1114,29 @@ class HandsComplementCataMap(Base):
 	abbr: Mapped[str | None] = mapped_column(String(20), nullable=True)
 	col_order: Mapped[int | None] = mapped_column(Integer, nullable=True)
 	row_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+# ── Hands Summary Report HO (Winsome Reports) ──
+# Figures typed on the report page per branch and date (loom run, production, staff counts).
+# On winsome and nbjcl (dbqueries/migrations/hands_summary_ho_input.sql); gdn* columns are NBJCL's.
+class HandsSummaryHoInput(Base):
+	__tablename__ = "hands_summary_ho_input"
+	__table_args__ = (UniqueConstraint("branch_id", "entry_date", name="uq_hsi_branch_date"),)
+	input_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+	branch_id: Mapped[int] = mapped_column(Integer, nullable=False)
+	entry_date: Mapped[Date] = mapped_column(Date, nullable=False)
+	loom_run: Mapped[float | None] = mapped_column(Double, nullable=True)
+	weaving_prod: Mapped[float | None] = mapped_column(Double, nullable=True)
+	gdn5_prod: Mapped[float | None] = mapped_column(Double, nullable=True)
+	spg_warp: Mapped[float | None] = mapped_column(Double, nullable=True)
+	spg_weft: Mapped[float | None] = mapped_column(Double, nullable=True)
+	staff: Mapped[float | None] = mapped_column(Double, nullable=True)
+	clerk: Mapped[float | None] = mapped_column(Double, nullable=True)
+	watch_ward: Mapped[float | None] = mapped_column(Double, nullable=True)
+	others_staff: Mapped[float | None] = mapped_column(Double, nullable=True)
+	security_vch: Mapped[float | None] = mapped_column(Double, nullable=True)
+	contract_hands: Mapped[float | None] = mapped_column(Double, nullable=True)
+	gdn3_hands: Mapped[float | None] = mapped_column(Double, nullable=True)
+	gdn5_hands: Mapped[float | None] = mapped_column(Double, nullable=True)
+	gdn6_hands: Mapped[float | None] = mapped_column(Double, nullable=True)
+	gdn8_hands: Mapped[float | None] = mapped_column(Double, nullable=True)

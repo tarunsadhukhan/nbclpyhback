@@ -30,6 +30,7 @@ from sqlalchemy.sql import text
 
 from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
+from src.common.utils import parse_json_body
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -677,6 +678,27 @@ def daily_shift_wise_hands(db, b, f, t, extra):
     return cols, out
 
 
+def hands_summary_ho(db, b, f, t, extra, inputs=None):
+    """Hands Summary Report HO (src/hrms/nbjclreports/hands_ho.py; imported here, late, to avoid a cycle)."""
+    from src.hrms.nbjclreports import hands_ho
+    return hands_ho.hands_summary_ho(db, b, f, t, extra, inputs=inputs)
+
+
+def _hands_ho_inputs(db, b, t):
+    from src.hrms.nbjclreports import hands_ho
+    return hands_ho.load(db, b, t)
+
+
+def _hands_ho_save(db, b, t, inputs):
+    from src.hrms.nbjclreports import hands_ho
+    hands_ho.save_inputs(db, b, t, inputs, hands_ho.NAMES)
+
+
+def _hands_ho_input_list():
+    from src.hrms.nbjclreports import hands_ho
+    return hands_ho.INPUTS
+
+
 # key = last segment of the seeded menu path hrms/nbjclreports/attendanceRegister/<key>
 # (run_seed_nbjcl_reports_menu.py camel-cases the legacy report name)
 REPORTS: dict[str, dict] = {
@@ -697,11 +719,77 @@ REPORTS: dict[str, dict] = {
     "attendanceTimeReport": {"title": "Attendance Time Report", "dates": "single", "extra": "shift", "build": time_report},
     "deptWiseOcpWiseHandsSummary": {"title": "Dept. Wise. Ocp. Wise Hands Summary", "dates": "range", "extra": "dept", "build": dept_ocp_hands},
     "dailyShiftWiseHands": {"span": "day", "title": "Daily Shift Wise Hands", "dates": "single", "extra": None, "build": daily_shift_wise_hands, "fill_page": True},
+    # figures typed on the page (inputs), saved per date (load_inputs); returns a 3-sheet .xlsx download
+    "handsSummaryReportHo": {"span": "day", "title": "Hands Summary Report HO", "dates": "single", "extra": None,
+                             "build": hands_summary_ho, "inputs": _hands_ho_input_list,
+                             "load_inputs": _hands_ho_inputs, "save_inputs": _hands_ho_save},
 }
 EXTRA_LABELS = {"shift": "Shift", "dept": "Department", "main_shift": "Main Shift"}
 
 
 # ─── Endpoints ─────────────────────────────────────────────────────────────
+
+
+def _inputs_of(spec: dict) -> list[dict] | None:
+    i = spec.get("inputs")
+    return i() if callable(i) else i
+
+
+def read_inputs(request: Request, spec: dict) -> dict:
+    """{name: float} of the report's typed inputs that were filled (query parameters of those names)."""
+    out = {}
+    for i in _inputs_of(spec) or []:
+        raw = (request.query_params.get(i["name"]) or "").strip()
+        if not raw:
+            continue
+        try:
+            out[i["name"]] = float(raw)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"{i['label']} must be a number")
+    return out
+
+
+def read_figures(body: dict, spec: dict) -> dict:
+    """{name: float | None} of a save request's "inputs" ({name: number | "" | null}); unknown names are refused."""
+    names = {i["name"]: i["label"] for i in _inputs_of(spec) or []}
+    raw = body.get("inputs") or {}
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=400, detail="inputs must be an object")
+    out = {}
+    for k, v in raw.items():
+        if k not in names:
+            raise HTTPException(status_code=400, detail=f"Unknown input '{k}'")
+        v = v.strip() if isinstance(v, str) else v
+        if v in (None, ""):
+            out[k] = None
+            continue
+        try:
+            out[k] = float(v)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f"{names[k]} must be a number")
+    return out
+
+
+def save_report_inputs(request: Request, db: Session, spec: dict, label: str) -> dict:
+    """Body {"branch_id", "date_to", "inputs"}: store the figures of the date and return them as saved."""
+    if not spec or not spec.get("save_inputs"):
+        raise HTTPException(status_code=404, detail=f"Report '{label}' keeps no saved inputs")
+    body = parse_json_body(request) or {}
+    try:
+        branch_id = int(body.get("branch_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="branch_id is required")
+    t = _date(body.get("date_to"), "date_to")
+    figures = read_figures(body, spec)
+    try:
+        spec["save_inputs"](db, branch_id, t, figures)
+        return {"data": spec["load_inputs"](db, branch_id, t), "message": f"Saved for {t:%d/%m/%Y}"}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        logger.error(f"Saving inputs of {label} failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 def _date(value: str | None, name: str) -> date:
@@ -732,7 +820,7 @@ def attendance_register_setup(
     options = {"shift": [{"value": s, "label": s} for s in shifts],
                "main_shift": [{"value": s, "label": s} for s in main], "dept": depts}
     reports = {k: {"title": v["title"], "dates": v["dates"], "span": v.get("span", "fortnight"),
-                   "fill_page": v.get("fill_page", False),
+                   "fill_page": v.get("fill_page", False), "inputs": _inputs_of(v),
                    "extra": ({"label": EXTRA_LABELS[v["extra"]],
                               "options": [{"value": "", "label": "All"}, *options[v["extra"]]]} if v["extra"] else None)}
                for k, v in REPORTS.items()}
@@ -762,14 +850,52 @@ def attendance_register_report(
         raise HTTPException(status_code=400, detail="From date is after To date")
     if (t - f).days > 92:
         raise HTTPException(status_code=400, detail="Select a period of three months or less")
+    kwargs = {"inputs": read_inputs(request, spec)} if _inputs_of(spec) else {}
     try:
-        columns, rows = spec["build"](db, int(branch_id), f, t, (extra or "").strip())
+        built = spec["build"](db, int(branch_id), f, t, (extra or "").strip(), **kwargs)
     except HTTPException:
         raise
     except Exception as e:  # noqa: BLE001 — surfaced to the page
         logger.error(f"NBJCL attendance report {report} failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
+    columns, rows = built[0], built[1]
     fields = [c["field"] for c in columns]
     data = [{"id": i, **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items() if k in fields}}
             for i, r in enumerate(rows)]
-    return {"title": spec["title"], "columns": columns, "data": data, "total": len(data)}
+    return {"title": spec["title"], "columns": columns, "data": data, "total": len(data),
+            "download": built[2] if len(built) > 2 else None, "inputs": built[3] if len(built) > 3 else None}
+
+
+@router.post("/nbjcl/attendance-register/{report}/inputs")
+def attendance_register_save_inputs(
+    report: str,
+    request: Request,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Save the figures typed for a date (body {"branch_id", "date_to", "inputs": {name: number | null}})."""
+    return save_report_inputs(request, db, REPORTS.get(report), report)
+
+
+@router.get("/nbjcl/attendance-register/{report}/inputs")
+def attendance_register_inputs(
+    report: str,
+    request: Request,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+    branch_id: int | None = None,
+    date_to: str | None = None,
+):
+    """Saved figures of a report's typed inputs for one date (empty when none are saved)."""
+    spec = REPORTS.get(report)
+    if not spec or not spec.get("load_inputs"):
+        raise HTTPException(status_code=404, detail=f"Report '{report}' keeps no saved inputs")
+    if not branch_id:
+        raise HTTPException(status_code=400, detail="branch_id is required")
+    try:
+        return {"data": spec["load_inputs"](db, int(branch_id), _date(date_to, "date_to"))}
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"NBJCL attendance report inputs {report} failed: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=str(e))
