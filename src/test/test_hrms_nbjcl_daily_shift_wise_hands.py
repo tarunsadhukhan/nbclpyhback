@@ -27,11 +27,12 @@ CATA_MAP = [Row(cata_id=84, abbr="PR.", col_order=10, row_id=None), Row(cata_id=
             Row(cata_id=100, abbr=None, col_order=None, row_id=303)]        # CONTRACTOR -> 303
 
 
-def _db(hands, layout=LAYOUT):
-    """Mock session answering, in order: layout, department map, category map, attendance hands."""
+def _db(hands, layout=LAYOUT, manual=(), manual_cols=()):
+    """Mock session answering, in order: layout, department map, category map, attendance hands,
+    hands typed on Daily Hands Entry, columns of no category (V)."""
     db = MagicMock()
     results = []
-    for data in (layout, DEPT_MAP, CATA_MAP, hands):
+    for data in (layout, DEPT_MAP, CATA_MAP, hands, list(manual), list(manual_cols)):
         res = MagicMock()
         res.fetchall.return_value = data
         results.append(res)
@@ -43,8 +44,8 @@ def _hand(dept_id, shift, cata_id, hands, cata_desc="01 - PERMANENT", is_cash=0)
     return Row(dept_id=dept_id, cata_id=cata_id, cata_desc=cata_desc, shift=shift, hands=hands, is_cash=is_cash)
 
 
-def _run(hands, layout=LAYOUT):
-    cols, out = daily_shift_wise_hands(_db(hands, layout), 87, DAY, DAY, "")
+def _run(hands, layout=LAYOUT, manual=(), manual_cols=()):
+    cols, out = daily_shift_wise_hands(_db(hands, layout, manual, manual_cols), 87, DAY, DAY, "")
     heads = {f'{c["group"][0]} {c["headerName"]}' if c.get("group") else c["headerName"]: c["field"] for c in cols}
     return cols, heads, {r["dept"]: r for r in out}, out
 
@@ -61,7 +62,7 @@ def test_columns_follow_category_map_order_per_shift():
     assert heads[1:6] == [("A SHIFT", "PR."), ("A SHIFT", "PF"), ("A SHIFT", "T"), ("A SHIFT", "K"), ("A SHIFT", "TOTAL")]
     assert heads[6:11] == [("B SHIFT", "PR."), ("B SHIFT", "PF"), ("B SHIFT", "T"), ("B SHIFT", "K"), ("B SHIFT", "TOTAL")]
     assert heads[-1] == (None, "GRAND TOTAL")
-    assert all(c.get("decimals") == 0 for c in cols[1:])
+    assert all(c.get("decimals") == 2 for c in cols[1:])
     assert all(c.get("align") == "center" for c in cols[1:])          # every shift and the grand total
 
 
@@ -135,3 +136,51 @@ def test_cash_contractor_is_placed_by_department_not_contractor_row():
     _, heads, d, _ = _run([_hand(2, "A", 100, 4, cata_desc="CONTRACTOR", is_cash=1)])
     assert d["102 - BATCHING"][heads["A K"]] == 4
     assert heads["A K"] not in d["303 - Cont.Labour (P/Rated)"]
+
+
+def test_hands_are_work_hours_less_idle_over_eight():
+    # the query sums (working_hours - idle_hours) / 8, so part-hands arrive as fractions
+    sql_db = _db([])
+    daily_shift_wise_hands(sql_db, 87, DAY, DAY, "")
+    sql = str(sql_db.execute.call_args_list[3].args[0])
+    assert "SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)) / 8" in sql
+    assert "COUNT(DISTINCT" not in sql
+    _, heads, d, _ = _run([
+        _hand(1, "A", 84, 2.5),               # e.g. two full shifts + a half day after a gate pass
+        _hand(1, "A", 84, 0.75, is_cash=1),   # 6 hours of cash work
+        _hand(2, "A", 84, 0.625),             # 5 hours
+        _hand(30, "A", 84, 0.625),
+    ])
+    assert d["101 - JUTE"][heads["A PR."]] == 2.5 and d["101 - JUTE"][heads["A K"]] == 0.75
+    assert d["102 - BATCHING"]["grand"] == 0.62          # cells show 2 decimals
+    assert d["TOTAL :"]["grand"] == 4.5                  # totals add the unrounded hands (not 4.49)
+
+
+def _manual(row_id, shift, abbr, hands):
+    return Row(row_id=row_id, shift_name=shift, abbr=abbr, hands=hands)
+
+
+V_COL = [Row(abbr="V", col_order=50)]
+
+
+def test_v_column_sits_between_its_neighbours_in_every_shift():
+    cols, _, _, _ = _run([], manual_cols=V_COL)
+    a_heads = [c["headerName"] for c in cols if c.get("group") == "A SHIFT"]
+    assert a_heads == ["PR.", "PF", "T", "V", "K", "TOTAL"]       # V (50) after T (30), before K (90)
+    assert [c["headerName"] for c in cols if c.get("group") == "C SHIFT"][3] == "V"
+
+
+def test_entered_hands_add_to_their_rows_and_totals():
+    clerk = next(r.row_id for r in LAYOUT if r.row_name == "201 - CLERK")
+    cont = next(r.row_id for r in LAYOUT if r.row_name.startswith("303"))
+    _, heads, d, _ = _run(
+        [_hand(125, "A", 84, 1)],                               # one clerk present by attendance
+        manual=[_manual(clerk, "A", "PR.", 2), _manual(clerk, "A", "V", 7.5),
+                _manual(clerk, "B", "PF", 1), _manual(cont, "C", "T", 3), _manual(clerk, "G", "PR.", 9)],
+        manual_cols=V_COL)
+    c = d["201 - CLERK"]
+    assert c[heads["A PR."]] == 3 and c[heads["A V"]] == 7.5 and c["a_total"] == 10.5
+    assert c[heads["B PF"]] == 1 and c["grand"] == 11.5                 # shift G is not on the report
+    assert d["Sub Total :"]["grand"] == 11.5
+    assert d["303 - Cont.Labour (P/Rated)"][heads["C T"]] == 3
+    assert d["Grand Total :"]["grand"] == 14.5

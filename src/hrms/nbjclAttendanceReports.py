@@ -545,13 +545,29 @@ def _hands_layout(db, b: int):
     return layout, dept_row, cata
 
 
+def hands_col_order(db, b: int, cata: dict) -> dict[str, tuple]:
+    """Report column abbreviation -> sort key: every abbreviation of the category map plus the columns that
+    belong to no category (hands_complement_manual_col: V), in column order."""
+    order: dict[str, tuple] = {}
+    extra = db.execute(text(
+        "SELECT abbr, col_order FROM hands_complement_manual_col WHERE branch_id = :b"), {"b": b}).fetchall()
+    for abbr, col in [(m.abbr, m.col_order) for m in cata.values()] + [(m.abbr, m.col_order) for m in extra]:
+        if abbr:
+            key = (col if col is not None else 9999, abbr)
+            order[abbr] = min(order.get(abbr, key), key)
+    return order
+
+
 def daily_shift_wise_hands(db, b, f, t, extra):
-    """DLY HAND.xlsx sheet FINAL ("Complement"): on one date, hands (employees present on duty) per
-    report row, split by main shift A / B / C and, within each shift, by category abbreviation.
+    """DLY HAND.xlsx sheet FINAL ("Complement"): on one date, hands per report row, split by main
+    shift A / B / C and, within each shift, by category abbreviation. Hands = (working_hours -
+    idle_hours) / 8 summed over the attendance rows, so a full 8-hour duty with no idle time is 1 hand
+    and part-hands show with 2 decimals; totals add the unrounded values.
 
     The layout is data (see dbqueries/migrations/nbjcl_hands_complement_tables.sql): sections and rows
     in print order, each section closed by its total label, then the Grand Total; departments map to
-    rows (an unmapped one counts on the row marked is_default); categories map to abbreviations (sheet
+    rows (an unmapped one counts on the row marked is_default); the hands typed on HRMS > Daily Hands
+    Entry (hands_complement_manual, staff rows) are added to their row / shift / column; categories map to abbreviations (sheet
     CATMAST; unmapped ones show the first 7 characters of their name, as the workbook did) and may send
     their employees to a fixed row whatever the department (CONTRACTOR -> 303). A row with nobody
     present is shown blank. Cash attendance (type C) is counted in the K column whatever the
@@ -565,7 +581,7 @@ def daily_shift_wise_hands(db, b, f, t, extra):
     rows = db.execute(text("""
         SELECT sd.dept_id, o.catagory_id AS cata_id, IFNULL(cm.cata_desc, 'UNASSIGNED') AS cata_desc,
                sh.shift_name AS shift, IF(da.attendance_type = 'C', 1, 0) AS is_cash,
-               COUNT(DISTINCT da.eb_id) AS hands
+               SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)) / 8 AS hands
         FROM daily_attendance da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
@@ -576,12 +592,12 @@ def daily_shift_wise_hands(db, b, f, t, extra):
           AND CAST(da.status_id AS UNSIGNED) = 3 AND IFNULL(da.attendance_type, '') <> 'O'
         GROUP BY 1, 2, 3, 4, 5"""), {"b": b, "t": t}).fetchall()
 
-    # columns: every abbreviation of the category map in its column order, then fallbacks met today
-    col_order: dict[str, tuple] = {}
-    for m in cata.values():
-        if m.abbr:
-            key = (m.col_order if m.col_order is not None else 9999, m.abbr)
-            col_order[m.abbr] = min(col_order.get(m.abbr, key), key)
+    manual = db.execute(text("""
+        SELECT row_id, shift_name, abbr, hands FROM hands_complement_manual
+        WHERE branch_id = :b AND entry_date = :t AND hands <> 0"""), {"b": b, "t": t}).fetchall()
+
+    # columns: every abbreviation of the category map (and V) in column order, then fallbacks met today
+    col_order = hands_col_order(db, b, cata)
 
     # Cash attendance (type C) counts in the K column whatever the employee's own category
     # (permanent, badli, ...), and is placed like a K-category employee (its row override, if any).
@@ -598,6 +614,8 @@ def daily_shift_wise_hands(db, b, f, t, extra):
 
     for r in rows:
         col_order.setdefault(abbr_of(r), (10000, abbr_of(r)))
+    for r in manual:
+        col_order.setdefault(r.abbr, (10000, r.abbr))
     abbrs = sorted(col_order, key=col_order.get)
     keys = {a: f"c{i}" for i, a in enumerate(abbrs)}
     fields = [f"{s.lower()}_{keys[a]}" for s in HANDS_SHIFTS for a in abbrs] \
@@ -605,6 +623,14 @@ def daily_shift_wise_hands(db, b, f, t, extra):
 
     lines: dict[int, dict] = {}
     unplaced = 0.0
+
+    def add(row_id: int, shift: str, abbr: str, hands: float) -> None:
+        line = lines.setdefault(row_id, collections.defaultdict(float))
+        s = shift.lower()
+        line[f"{s}_{keys[abbr]}"] += hands
+        line[f"{s}_total"] += hands
+        line["grand"] += hands
+
     for r in rows:
         if r.shift not in HANDS_SHIFTS:
             continue
@@ -613,21 +639,20 @@ def daily_shift_wise_hands(db, b, f, t, extra):
         if row_id is None:
             unplaced += float(r.hands)
             continue
-        line = lines.setdefault(row_id, collections.defaultdict(float))
-        s = r.shift.lower()
-        line[f"{s}_{keys[abbr_of(r)]}"] += float(r.hands)
-        line[f"{s}_total"] += float(r.hands)
-        line["grand"] += float(r.hands)
+        add(row_id, r.shift, abbr_of(r), float(r.hands))
+    for r in manual:
+        if r.shift_name in HANDS_SHIFTS:
+            add(r.row_id, r.shift_name, r.abbr, float(r.hands))
     if unplaced:
         raise HTTPException(status_code=400, detail=(
-            f"{int(unplaced)} hands belong to departments with no report row and no default row is set up"))
+            f"{unplaced:g} hands belong to departments with no report row and no default row is set up"))
 
     def totals(row_ids) -> dict:
         tot = dict.fromkeys(fields, 0)
         for rid in row_ids:
             for fld in fields:
-                tot[fld] += round(lines.get(rid, {}).get(fld, 0.0))
-        return tot
+                tot[fld] += lines.get(rid, {}).get(fld, 0.0)
+        return {fld: round(v, 2) for fld, v in tot.items()}
 
     out: list[dict] = []
     for _, section in itertools.groupby(layout, key=lambda r: r.section_id):
@@ -635,13 +660,13 @@ def daily_shift_wise_hands(db, b, f, t, extra):
         for r in section:
             v = lines.get(r.row_id)
             # nobody present: the row is listed with its cells left blank, as on the workbook
-            out.append({"dept": r.row_name, **({fld: round(v.get(fld, 0.0)) for fld in fields} if v else {})})
+            out.append({"dept": r.row_name, **({fld: round(v.get(fld, 0.0), 2) for fld in fields} if v else {})})
         if section[0].total_label:
             out.append({"dept": section[0].total_label, **totals(r.row_id for r in section)})
     out.append({"dept": "Grand Total :", **totals(lines)})
 
     def hands_col(field: str, header: str, group: str | None, width: int) -> dict:
-        return {**_num(field, header, width), "decimals": 0, "align": "center",
+        return {**_num(field, header, width), "decimals": 2, "align": "center",
                 **({"group": group} if group else {})}
 
     cols = [_col("dept", "DEPT", width=230)]

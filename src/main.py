@@ -48,6 +48,7 @@ from src.inventory.issue import router as issue_router
 from src.inventory.reports import router as inventory_reports_router
 from src.hrms.reports import router as hrms_reports_router
 from src.hrms.nbjclAttendanceReports import router as nbjcl_attendance_reports_router
+from src.hrms.nbjclHandsEntry import router as nbjcl_hands_entry_router
 from src.hrms.nbjclreports import router as nbjcl_reports_router
 from src.hrms.winsomereports import router as winsome_reports_router
 from src.hrms.hrmsDashboard import router as hrms_dashboard_router
@@ -182,6 +183,7 @@ from src.hrms.winsomeLayoff import router as hrms_winsome_layoff_router
 from src.hrms.winsomePlCl import router as hrms_winsome_plcl_router
 from src.hrms.winsomeStaff import router as hrms_winsome_staff_router
 from src.hrms.nbjclMasterData import router as hrms_nbjcl_master_data_router
+from src.hrms.nbjclQueryManager import router as hrms_nbjcl_query_manager_router
 from src.hrms.winsomePf import router as hrms_winsome_pf_router
 from src.hrms.staffSalaryProcess import router as hrms_staff_salary_process_router
 from src.common.attachments.router import router as attachments_router
@@ -351,6 +353,7 @@ app.include_router(issue_router, prefix="/api/inventoryIssue", tags=["inventory-
 app.include_router(inventory_reports_router, prefix="/api/inventoryReports", tags=["inventory-reports"])
 app.include_router(hrms_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 app.include_router(nbjcl_attendance_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
+app.include_router(nbjcl_hands_entry_router, prefix="/api/nbjclHandsEntry", tags=["hrms-hands-entry"])
 app.include_router(nbjcl_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 app.include_router(winsome_reports_router, prefix="/api/hrmsReports", tags=["hrms-reports"])
 app.include_router(hrms_dashboard_router, prefix="/api/hrmsDashboard", tags=["hrms-dashboard"])
@@ -401,6 +404,7 @@ app.include_router(hrms_winsome_layoff_router, prefix="/api/winsomeEntries", tag
 app.include_router(hrms_winsome_plcl_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
 app.include_router(hrms_winsome_staff_router, prefix="/api/winsomeStaff", tags=["hrms-winsome-staff"])
 app.include_router(hrms_nbjcl_master_data_router, prefix="/api/nbjclMasterData", tags=["hrms-nbjcl-master-data"])
+app.include_router(hrms_nbjcl_query_manager_router, prefix="/api/nbjclQueryManager", tags=["hrms-nbjcl-query-manager"])
 app.include_router(hrms_winsome_pf_router, prefix="/api/winsomePf", tags=["hrms-winsome-pf"])
 app.include_router(hrms_staff_salary_process_router, prefix="/api/hrms", tags=["hrms-staff-salary-process"])
 

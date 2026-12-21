@@ -138,7 +138,10 @@ def get_portal_user_menus(user_id: int = None):
         left join role_menu_map rmm on rmm.role_id = urm.role_id
         left join menu_mst mm on mm.menu_id = rmm.menu_id and mm.active =1
         left join control_co_module ccm on urm.co_id = ccm.co_id and ccm.module_id = mm.module_mst_id
-    where urm.user_id = :user_id and ifnull(ccm.access_type,0) not in (2) ;
+    where urm.user_id = :user_id and ifnull(ccm.access_type,0) not in (2)
+      -- a role mapped to an inactive menu would otherwise emit a nameless, parentless row
+      -- (blank top-level item in the sidebar)
+      and (rmm.menu_id is null or mm.menu_id is not null) ;
     """
     query = text(sql)
     return query
