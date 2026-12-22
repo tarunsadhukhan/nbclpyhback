@@ -4,6 +4,7 @@
 GET_ALL_DEPARTMENTS = """
     SELECT MIN(sub_dept_id) AS id, sub_dept_desc AS name
     FROM sub_dept_mst
+    WHERE active = 1
     GROUP BY sub_dept_desc
     ORDER BY sub_dept_desc
 """
@@ -12,7 +13,7 @@ GET_DEPARTMENTS_BY_BRANCH = """
     SELECT MIN(s.sub_dept_id) AS id, s.sub_dept_desc AS name
     FROM sub_dept_mst s
     JOIN dept_mst d ON s.dept_id = d.dept_id
-    WHERE d.branch_id = %s
+    WHERE d.branch_id = %s AND s.active = 1
     GROUP BY s.sub_dept_desc
     ORDER BY s.sub_dept_desc
 """
@@ -22,7 +23,7 @@ GET_DEPARTMENTS_BY_COMPANY_BRANCH = """
     FROM sub_dept_mst s
     JOIN dept_mst d ON s.dept_id = d.dept_id
     JOIN branch_mst b ON d.branch_id = b.branch_id
-    WHERE b.co_id = %s AND d.branch_id = %s
+    WHERE b.co_id = %s AND d.branch_id = %s AND s.active = 1
     GROUP BY s.sub_dept_desc
     ORDER BY s.sub_dept_desc
 """
@@ -32,7 +33,7 @@ GET_DEPARTMENTS_BY_COMPANY = """
     FROM sub_dept_mst s
     JOIN dept_mst d ON s.dept_id = d.dept_id
     JOIN branch_mst b ON d.branch_id = b.branch_id
-    WHERE b.co_id = %s
+    WHERE b.co_id = %s AND s.active = 1
     GROUP BY s.sub_dept_desc
     ORDER BY s.sub_dept_desc
 """
