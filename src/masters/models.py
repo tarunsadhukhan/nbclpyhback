@@ -159,6 +159,7 @@ class SubDeptMst(Base):
     dept_id = Column(Integer, nullable=True)
     updated_date_time = Column(DateTime, nullable=False, default=func.now())
     order_no = Column(Integer, nullable=True)
+    active = Column(Integer, nullable=False, default=1, server_default="1")
 
     # optional relationship to DeptMst
 #    dept = relationship("DeptMst", foreign_keys=[dept_id])

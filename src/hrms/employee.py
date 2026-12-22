@@ -237,7 +237,11 @@ def employee_create_setup(
             m = r._mapping
             source = m["source"]
             if source in result:
-                result[source].append({"label": m["name"], "value": str(m["id"])})
+                option = {"label": m["name"], "value": str(m["id"])}
+                if source == "sub_departments":
+                    # forms hide inactive ones; filters still list them
+                    option["active"] = m.get("active", 1)
+                result[source].append(option)
 
         # Reporting employees — filtered by branch_id if provided, otherwise co_id fallback
         if branch_id:

@@ -426,6 +426,11 @@ def subdept_master_create(
         if order_by_int < 0:
             raise HTTPException(status_code=400, detail="Order By (order_by) must be a non-negative integer")
 
+        # active: 1 = active, 0 = inactive. When absent: new rows are active, edits keep the stored value.
+        active = _parse_int(payload.get("active"), "Active")
+        if active not in (None, 0, 1):
+            raise HTTPException(status_code=400, detail="Active must be 1 (active) or 0 (inactive)")
+
         user_id_int = int(user_id) if user_id and str(user_id).isdigit() else None
 
         # Edit path: the subdepartment page posts here with subdept_master_id to update.
@@ -438,6 +443,8 @@ def subdept_master_create(
             existing.sub_dept_desc = subdept_name
             existing.dept_id = dept_id
             existing.order_no = order_by_int
+            if active is not None:
+                existing.active = active
             existing.updated_by = user_id_int
             existing.updated_date_time = now_ist()
             db.commit()
@@ -450,6 +457,7 @@ def subdept_master_create(
             dept_id=dept_id,
             updated_date_time=now_ist(),
             order_no=order_by_int,
+            active=1 if active is None else active,
         )
         print(f"New SubDeptMst object: {new_subdept_master}", flush=True)
         db.add(new_subdept_master)

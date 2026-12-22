@@ -516,7 +516,7 @@ def get_subdept_master(co_id: int = None, branch_ids: list = None):
   print("Getting sub-department master for co_id:", co_id, "branch_ids:", branch_ids)
   sql = """
   select sdm.sub_dept_id id,sdm.sub_dept_code subdept_code,sdm.sub_dept_desc subdept_name,dm.dept_desc dept_name,
-  bm.branch_name branch_display,1 active,dm.dept_id,bm.branch_id,sdm.order_no order_by  from sub_dept_mst sdm 
+  bm.branch_name branch_display,sdm.active,dm.dept_id,bm.branch_id,sdm.order_no order_by  from sub_dept_mst sdm 
   left join dept_mst dm on dm.dept_id =sdm.dept_id
   left join branch_mst bm on bm.branch_id =dm.branch_id
   WHERE (:search IS NULL OR dm.dept_code LIKE :search OR dm.dept_desc LIKE :search)

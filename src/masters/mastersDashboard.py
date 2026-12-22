@@ -56,7 +56,7 @@ _WORKING = """
 
 DEPARTMENTS_SQL = f"""
     SELECT dm.dept_id, dm.dept_code, dm.dept_desc,
-           (SELECT COUNT(*) FROM sub_dept_mst s WHERE s.dept_id = dm.dept_id) AS sub_depts,
+           (SELECT COUNT(*) FROM sub_dept_mst s WHERE s.dept_id = dm.dept_id AND s.active = 1) AS sub_depts,
            (SELECT COUNT(*) FROM machine_mst m WHERE m.dept_id = dm.dept_id AND m.active = 1) AS machines,
            (SELECT COUNT(*) FROM designation_mst d WHERE d.dept_id = dm.dept_id AND d.active = 1) AS designations,
            (SELECT COUNT(*) FROM ({_WORKING}) w

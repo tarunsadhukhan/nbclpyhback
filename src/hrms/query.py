@@ -201,17 +201,17 @@ def get_employee_create_setup():
     :branch_id is a comma-separated branch id list (matches the portal sidebar's multi-branch selection).
     """
     return text("""
-        SELECT 'blood_groups' AS source, blood_group_id AS id, blood_group_name AS name FROM hrms_blood_group
+        SELECT 'blood_groups' AS source, blood_group_id AS id, blood_group_name AS name, 1 AS active FROM hrms_blood_group
         UNION ALL
-        SELECT 'sub_departments', sd.sub_dept_id, CONCAT(sd.sub_dept_desc, ' (', COALESCE(d.dept_desc, ''), ')') FROM sub_dept_mst sd LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id WHERE (:branch_id IS NULL OR FIND_IN_SET(d.branch_id, :branch_id))
+        SELECT 'sub_departments', sd.sub_dept_id, CONCAT(sd.sub_dept_desc, ' (', COALESCE(d.dept_desc, ''), ')'), sd.active FROM sub_dept_mst sd LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id WHERE (:branch_id IS NULL OR FIND_IN_SET(d.branch_id, :branch_id))
         UNION ALL
-        SELECT 'branches', branch_id, branch_name FROM branch_mst WHERE co_id = :co_id AND active = 1
+        SELECT 'branches', branch_id, branch_name, 1 FROM branch_mst WHERE co_id = :co_id AND active = 1
         UNION ALL
-        SELECT 'categories', cata_id, cata_desc FROM category_mst WHERE (:branch_id IS NULL OR FIND_IN_SET(branch_id, :branch_id))
+        SELECT 'categories', cata_id, cata_desc, 1 FROM category_mst WHERE (:branch_id IS NULL OR FIND_IN_SET(branch_id, :branch_id))
         UNION ALL
-        SELECT 'contractors', cont_id, contractor_name FROM contractor_mst WHERE (:branch_id IS NULL OR FIND_IN_SET(branch_id, :branch_id))
+        SELECT 'contractors', cont_id, contractor_name, 1 FROM contractor_mst WHERE (:branch_id IS NULL OR FIND_IN_SET(branch_id, :branch_id))
         UNION ALL
-        SELECT 'grades', grade_id, grade_name FROM grade_table
+        SELECT 'grades', grade_id, grade_name, 1 FROM grade_table
     """)
 
 

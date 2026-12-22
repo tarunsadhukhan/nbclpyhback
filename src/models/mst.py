@@ -654,6 +654,7 @@ class SubDeptMst(Base):
     dept_id = Column(Integer, ForeignKey("dept_mst.dept_id"), nullable=True, index=True)
     updated_date_time = Column(TIMESTAMP, nullable=False, server_default=func.current_timestamp())
     order_no = Column(Integer, nullable=True)
+    active = Column(Integer, nullable=False, default=1, server_default="1")
 
 
 # =============================================================================

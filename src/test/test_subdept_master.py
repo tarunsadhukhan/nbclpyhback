@@ -155,3 +155,25 @@ class TestSubDeptMasterCreate:
         }
         response = client.post("/api/deptMaster/subdept_master_create", json=payload)
         assert response.status_code == 404
+
+    def _payload(self, **extra):
+        return {"branch_id": 1, "subdept_name": "S", "subdept_code": "C", "dept_id": 4, "order_by": 1, **extra}
+
+    @pytest.mark.parametrize("extra, expected", [({}, 1), ({"active": 0}, 0), ({"active": 1}, 1)])
+    def test_create_stores_active(self, extra, expected):
+        response = client.post("/api/deptMaster/subdept_master_create", json=self._payload(**extra))
+        assert response.status_code == 201
+        assert self._mock_session.add.call_args[0][0].active == expected
+
+    @pytest.mark.parametrize("extra, expected", [({}, 0), ({"active": 1}, 1)])
+    def test_edit_changes_active_only_when_sent(self, extra, expected):
+        existing = MagicMock(sub_dept_id=7, active=0)
+        self._mock_session.query.return_value.filter.return_value.first.return_value = existing
+        response = client.post("/api/deptMaster/subdept_master_create",
+                               json=self._payload(subdept_master_id=7, **extra))
+        assert response.status_code == 200
+        assert existing.active == expected
+
+    def test_invalid_active_returns_400(self):
+        response = client.post("/api/deptMaster/subdept_master_create", json=self._payload(active=2))
+        assert response.status_code == 400
