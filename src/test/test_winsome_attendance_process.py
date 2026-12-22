@@ -1,68 +1,179 @@
 """
-Live check of the Winsome Attendance Process against the winsome tenant DB (needs DB credentials): ATTEN is
-rebuilt from the approved web attendance (daily_attendance). Runs inside one transaction that is rolled
-back, so nothing is kept.
+Winsome Attendance Process: the legacy rules on daily_attendance rows (no DB), plus one live check against the
+winsome tenant DB (needs DB credentials) inside a transaction that is rolled back, so nothing is kept.
 
     python -m pytest src/test/test_winsome_attendance_process.py -q
 """
-from datetime import date
+from collections import defaultdict
+from datetime import date, timedelta
 
 import pytest
-from sqlalchemy.orm import sessionmaker
-from sqlalchemy.sql import text
 
-from src.config.db import get_tenant_engine
 from src.hrms import winsomeAttendanceProcess as ap
 
-DAY = date(2026, 11, 12)  # a full working day with web attendance and weaving Helpers / Line Sardars
+DAY = date(2026, 11, 12)
+SHIFTS = {"A1": "A", "A2": "A", "B1": "B", "B2": "B", "C": "C", "G1": "G", "G2": "G"}
 
 
-@pytest.fixture()
-def db():
+def _row(shift="A1", d=DAY, **k):
+    return ap.Row(**{"id": 1, "ecode": "E1", "wdate": d, "shift": shift, "type": "R", "working": 8, "idle": 0, **k})
+
+
+def _days(*rows):
+    out = defaultdict(list)
+    for r in rows:
+        out[r.wdate].append(r)
+    return out
+
+
+def _masters(**k):
+    return ap.Masters(**{"grade": {"E1": "MILL-WORKMEN"}, "main_shift": SHIFTS, **k})
+
+
+def test_plain_duty_is_untouched():
+    r = _row(remarks="late")
+    ap.apply_rules(_days(r), DAY, "A1", _masters())
+    assert (r.type, r.idle, ap._remarks(r)) == ("R", 0, "late")
+
+
+@pytest.mark.parametrize("masters, reason", [
+    ({"egroup": {"E1": "OUTSIDER"}}, "Outsider"),
+    ({"leaves": {"E1": [(DAY, DAY)]}}, "On PL/CL leave"),
+    ({"holidays": {DAY}}, "Holiday"),
+])
+def test_duty_to_ot_is_noted_in_remarks(masters, reason):
+    r = _row(remarks="late")
+    ap.apply_rules(_days(r), DAY, "A1", _masters(**masters))
+    assert r.type == "O"
+    assert ap._remarks(r) == f"late [Attendance Process: DUTY to OT - {reason}]"
+
+
+def test_second_shift_becomes_ot():
+    a, b = _row("A1"), _row("B1", id=2)
+    ap.apply_rules(_days(a, b), DAY, "B1", _masters())
+    assert (a.type, b.type) == ("R", "O")
+    assert "Already on duty in A1" in ap._remarks(b)
+
+
+def test_one_loom_weaver_gets_half_the_hours():
+    k = {"dept": "111", "ocp": "070304"}
+    one, two = _row(machines=("12",), **k), _row(id=2, ecode="E2", machines=("12", "13"), **k)
+    ap.apply_rules(_days(one, two), DAY, "A1", _masters())
+    assert (one.idle, two.idle) == (4, 0)
+    assert ap._remarks(one) == "[Attendance Process: Gate pass 0 to 4 - One loom]"
+
+
+def test_seventh_duty_in_seven_days_becomes_ot_only_within_the_period():
+    def week():
+        return [_row(d=DAY - timedelta(days=i), id=i) for i in range(7)]
+    rows = week()
+    ap.apply_rules(_days(*rows), DAY, "A1", _masters(periods=[(DAY - timedelta(days=6), DAY)]))
+    assert [r.type for r in rows] == ["O"] + ["R"] * 6
+    rows = week()
+    ap.apply_rules(_days(*rows), DAY, "A1", _masters(periods=[(DAY - timedelta(days=5), DAY)]))
+    assert {r.type for r in rows} == {"R"}
+
+
+def _again(r, masters, **edits):
+    """Reload the saved row, as the next run sees it, and process it."""
+    n = _row(r.shift, type=r.type, idle=r.idle, remarks=ap._remarks(r), dept=r.dept, ocp=r.ocp, machines=r.machines)
+    for k, v in edits.items():
+        setattr(n, k, v)
+    ap.apply_rules(_days(n), DAY, n.shift, masters)
+    return n
+
+
+def test_rerun_is_stable_and_undoes_a_corrected_master():
+    r = _row(remarks="late", dept="111", ocp="070305", machines=("12",))
+    hol = _masters(holidays={DAY})
+    ap.apply_rules(_days(r), DAY, "A1", hol)
+    same = _again(r, hol)
+    assert (same.type, same.idle, ap._remarks(same)) == ("O", 4, ap._remarks(r))
+    gone = _again(r, _masters(), machines=("12", "13"))
+    assert (gone.type, gone.idle, ap._remarks(gone)) == ("R", 0, "late")
+
+
+def test_values_edited_after_the_process_and_entered_ot_are_kept():
+    r = _row(dept="111", ocp="070305", machines=("12",))
+    ap.apply_rules(_days(r), DAY, "A1", _masters())
+    assert _again(r, _masters(), idle=1.5).idle == 1.5
+    entered = _row(type="O", remarks="extra")
+    ap.apply_rules(_days(entered), DAY, "A1", _masters(holidays={DAY}))
+    assert (entered.type, ap._remarks(entered)) == ("O", "extra")
+    voucher = _row(type="C")
+    ap.apply_rules(_days(voucher), DAY, "A1", _masters(holidays={DAY}))
+    assert voucher.type == "C"
+
+
+def test_long_remarks_keep_the_note():
+    r = _row(remarks="x" * 255)
+    ap.apply_rules(_days(r), DAY, "A1", _masters(holidays={DAY}))
+    out = ap._remarks(r)
+    assert len(out) == ap.REMARKS_LEN and out.endswith("[Attendance Process: DUTY to OT - Holiday]")
+
+
+def test_nbjcl_second_shift_becomes_voucher_and_can_be_undone():
+    g, c = _row("G1"), _row("C", id=2, working=7.5, remarks="late")
+    for s in ("C", "G1"):
+        ap.apply_rules_nbjcl(_days(g, c), DAY, s, ap.Masters())
+    assert (g.type, c.type, c.working, c.idle) == ("R", "C", 7.5, 0)
+    assert ap._remarks(c) == "late [Attendance Process: DUTY to VOUCHER - Already on duty in G1]"
+    alone = _row("C", type="C", remarks=ap._remarks(c))  # the G1 row was removed since
+    ap.apply_rules_nbjcl(_days(alone), DAY, "C", ap.Masters())
+    assert (alone.type, ap._remarks(alone)) == ("R", "late")
+
+
+def test_nbjcl_leaves_other_rows_alone():
+    a, b = _row("A"), _row("B", id=2)  # A + B on one day stays DUTY, as in legacy
+    entered = _row("C", id=3, ecode="E2", type="C", remarks="cash")
+    for s in ("A", "B", "C"):
+        ap.apply_rules_nbjcl(_days(a, b, entered), DAY, s, _masters(holidays={DAY}))
+    assert (a.type, b.type, entered.type, ap._remarks(entered)) == ("R", "R", "C", "cash")
+    old = date(2023, 11, 30)
+    c = _row("C", d=old, id=2)
+    ap.apply_rules_nbjcl(_days(_row("G1", d=old), c), old, "C", ap.Masters())
+    assert c.type == "R"
+
+
+@pytest.mark.parametrize("rules, new", [(ap.apply_rules, "O"), (ap.apply_rules_nbjcl, "C")])
+def test_bulk_keeps_the_note_of_a_row_changed_by_an_earlier_shift(rules, new):
+    a, c = _row("A1"), _row("C", id=2, remarks="late")
+    for s in ("A1", "C"):  # A1 already changes the C row; the run of C must not lose the note
+        rules(_days(a, c), DAY, s, _masters())
+    assert c.type == new
+    assert ap._remarks(c).startswith("late [Attendance Process: DUTY to ") and ap._remarks(c).count("DUTY to") == 1
+
+
+def test_branch_picks_the_mill():
+    from fastapi import HTTPException
+    assert ap._is_nbjcl(87) and ap._is_nbjcl("87") and not ap._is_nbjcl(110)
+    ap._check_branch(87), ap._check_branch(110)
+    for bad in (None, "", 1):
+        with pytest.raises(HTTPException):
+            ap._check_branch(bad)
+
+
+def test_live_process_updates_daily_attendance_and_repeats():
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.sql import text
+
+    from src.config.db import get_tenant_engine
     try:
-        s = sessionmaker(bind=get_tenant_engine("winsome"))()
-        s.execute(text("SELECT 1 FROM daily_attendance LIMIT 1"))
+        db = sessionmaker(bind=get_tenant_engine("winsome"))()
+        db.execute(text("SELECT 1 FROM daily_attendance LIMIT 1"))
     except Exception as e:  # no DB access here
         pytest.skip(f"winsome DB not reachable: {e}")
-    yield s
-    s.rollback()
-    s.close()
-
-
-def _web(db, d: date, shift: str) -> set[str]:
-    """Non-staff workers with approved web attendance in the spell."""
-    return {r[0] for r in db.execute(text("""
-        SELECT DISTINCT o.emp_code FROM daily_attendance da
-        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
-        JOIN spell_mst sp ON sp.spell_id = da.spell_id
-        WHERE da.attendance_date = :d AND sp.spell_code = :s AND da.is_active = 1
-          AND CAST(da.status_id AS UNSIGNED) = 3
-          AND o.emp_code COLLATE utf8mb4_unicode_ci NOT IN (SELECT ECode FROM PayOEMP WHERE Grade = 'STAFF')"""),
-        {"d": d, "s": shift})}
-
-
-def test_atten_is_rebuilt_from_daily_attendance(db):
-    web = _web(db, DAY, "A1")
-    if not web:
-        pytest.skip("no web attendance on the test day")
-    n = ap.attn_process(db, DAY, "A1")
-    rows = db.execute(text("""SELECT emp_code, entry_id, dept_code, ocp_code, work_type, Shift_HR, Work_HR, HeadCount
-                              FROM ATTEN WHERE WDate = :d AND WShift = 'A1'"""), {"d": DAY}).all()
-    assert n == len(rows) == len(web)
-    assert {r.emp_code for r in rows} == web
-    assert all(r.entry_id.startswith("WEB-") for r in rows)
-    assert all(r.dept_code and r.ocp_code for r in rows)  # every web designation maps to an ODPT occupation
-    assert {r.work_type for r in rows} <= {"DUTY", "OT"}
-    assert all(float(r.HeadCount) == pytest.approx(float(r.Work_HR) / 8) for r in rows)
-
-
-def test_line_sardar_and_helper_keep_their_last_line(db):
-    for s in ("A1", "A2", "B1", "B2"):
-        ap.attn_process(db, DAY, s)
-    rows = db.execute(text("""SELECT Job1_code FROM ATTEN WHERE WDate = :d AND ocp_code IN ('1608', '1609')"""),
-                      {"d": DAY}).all()
-    if not rows:
-        pytest.skip("no weaving Helpers / Line Sardars on the test day")
-    with_line = [r for r in rows if r.Job1_code != "-1"]
-    assert len(with_line) >= len(rows) * 0.9
-    assert all(r.Job1_code.startswith("16LN") for r in with_line)
+    try:
+        count = text("SELECT COUNT(*) FROM daily_attendance WHERE branch_id = 110 AND attendance_date = :d")
+        before = db.execute(count, {"d": DAY}).scalar()
+        first = ap.atten_process_bulk(db, 110, DAY, DAY, 1)
+        if not first["rows"]:
+            pytest.skip("no web attendance on the test day")
+        assert db.execute(count, {"d": DAY}).scalar() == before
+        noted = db.execute(text("""SELECT COUNT(*) FROM daily_attendance WHERE branch_id = 110
+            AND attendance_date = :d AND remarks LIKE '%[Attendance Process:%'"""), {"d": DAY}).scalar()
+        assert noted <= first["rows"] and (noted > 0) == (first["changed"] > 0)
+        assert ap.atten_process_bulk(db, 110, DAY, DAY, 1)["changed"] == 0
+    finally:
+        db.rollback()
+        db.close()

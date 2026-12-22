@@ -2,7 +2,7 @@
 Parity check for the Winsome Attendance Process port (src/hrms/winsomeAttendanceProcess.py).
 
 Runs ATTEN_PROCESS_BULK for a date range on the winsome mirror INSIDE a transaction, compares the rebuilt
-ATTEN rows with legacy ATTEN on SQL Server, then rolls back (nothing is written).
+daily_attendance rows with legacy ATTEN on SQL Server, then rolls back (nothing is written).
 
     PYTHONPATH=. .venv/Scripts/python.exe scripts/check_winsome_atten_parity.py 2026-11-01 2026-11-05
 
@@ -21,8 +21,8 @@ from sqlalchemy.sql import text  # noqa: E402
 
 from src.config.db import get_tenant_engine  # noqa: E402
 
-COLS = ["ID", "mch1_code", "mch2_code", "Job1_code", "work_type", "Shift_HR", "GatePass_HR", "Work_HR",
-        "Night_HR", "HeadCount"]
+COLS = ["work_type", "GatePass_HR", "Work_HR"]
+BRANCH_ID = 110
 
 
 def norm(v):
@@ -45,14 +45,20 @@ def main(f: date, t: date) -> int:
     raw_legacy = ms.cursor().execute("SELECT COUNT(*) FROM ATTENDANCE WHERE WDate >= ? AND WDate <= ?", f, t).fetchone()[0]
 
     with Session(get_tenant_engine("winsome")) as db:
-        raw_mirror = db.execute(text("SELECT COUNT(*) FROM ATTENDANCE WHERE WDate >= :f AND WDate <= :t"),
-                                {"f": f, "t": t}).scalar()
-        done = atten_process_bulk(db, f, t)
-        ours = {(r[0], str(r[1]), r[2]): [norm(x) for x in r[3:]]
-                for r in db.execute(text(sel.replace("?", ":f", 1).replace("?", ":t")), {"f": f, "t": t})}
+        done = atten_process_bulk(db, BRANCH_ID, f, t, 0)
+        ours = {(r[0].strip(), str(r[1]), r[2].strip()): [norm(x) for x in r[3:]] for r in db.execute(text("""
+            SELECT o.emp_code, da.attendance_date, sp.spell_code,
+                   CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT' ELSE da.attendance_type END,
+                   IFNULL(da.idle_hours, 0), IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)
+            FROM daily_attendance da
+            JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+            JOIN spell_mst sp ON sp.spell_id = da.spell_id
+            WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND da.is_active = 1
+              AND CAST(da.status_id AS UNSIGNED) = 3
+            ORDER BY da.daily_atten_id"""), {"b": BRANCH_ID, "f": f, "t": t})}
         db.rollback()
 
-    print(f"raw ATTENDANCE rows legacy={raw_legacy} mirror={raw_mirror}; shifts processed={len(done)}")
+    print(f"raw ATTENDANCE rows legacy={raw_legacy} port={len(ours)}; shifts processed={len(done['shifts'])}, rows changed={done['changed']}")
     print(f"ATTEN rows legacy={len(legacy)} port={len(ours)}")
     only_l, only_o = legacy.keys() - ours.keys(), ours.keys() - legacy.keys()
     diff = [(k, c, legacy[k][i], ours[k][i]) for k in legacy.keys() & ours.keys()

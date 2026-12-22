@@ -4,6 +4,7 @@ Writes run inside one transaction that is rolled back — nothing is kept.
 
     python -m pytest src/test/test_winsome_layoff.py -q
 """
+from datetime import date
 
 import pytest
 from fastapi import HTTPException
@@ -13,6 +14,7 @@ from starlette.requests import Request
 
 from src.config.db import get_tenant_engine
 from src.hrms import winsomeLayoff as lo
+from src.hrms import winsomeWagesProcess as ww
 
 TOKEN = {"user_id": 4}
 BRANCH = 110
@@ -49,10 +51,15 @@ def save(db, monkeypatch):
 @pytest.fixture()
 def key(db):
     """An attendance group of an open period with several workers and no layoff entry yet."""
+    ids = """SELECT MAX(x.daily_atten_id) AS id FROM daily_attendance x WHERE x.branch_id = 110 AND x.is_active = 1
+             AND CAST(x.status_id AS UNSIGNED) = 3 AND x.attendance_date BETWEEN '2026-11-01' AND '2026-12-31'
+             GROUP BY x.eb_id, x.attendance_date, x.spell_id"""
+    # with every fortnight of the data locked, unlock them inside the test transaction (rolled back)
+    db.execute(text("UPDATE PaySalaryPeriod SET Locked = 'N' WHERE Code LIKE 'P%' AND FromDate >= '2026-11-01'"))
     r = db.execute(text(f"""
-        SELECT a.WDate, a.WShift, a.dept_code, a.ocp_code FROM ATTEN a
-        WHERE a.WDate BETWEEN '2026-11-01' AND '2026-12-31' AND NOT {lo.IS_LOCKED.format(d='a.WDate')}
-          AND NOT EXISTS (SELECT 1 FROM Atten_LayOff l WHERE l.WDate = a.WDate AND l.WShift = a.WShift
+        SELECT a.WDate, a.WShift, a.dept_code, a.ocp_code FROM ({lo.web_atten_sql(ids)}) a
+        JOIN ODPT o ON o.DeptCode = a.dept_code AND o.OCPCode = a.ocp_code
+        WHERE NOT EXISTS (SELECT 1 FROM Atten_LayOff l WHERE l.WDate = a.WDate AND l.WShift = a.WShift
                           AND l.DeptCode = a.dept_code AND l.OcpCode = a.ocp_code)
         GROUP BY 1, 2, 3, 4 HAVING COUNT(*) > 5 AND MIN(a.Work_HR) >= 2 ORDER BY 1 DESC LIMIT 1""")).first()
     if not r:
@@ -87,8 +94,10 @@ def test_fill_save_edit_delete_and_wages_join(db, save, key):
     doc = lambda: lo.layoff_doc(_req(**key), db, TOKEN)["data"]  # noqa: E731
     assert [(x["ecode"], x["layoff_hr"], x["entry_id"]) for x in doc()] == [(w["ecode"], 1, w["entry_id"]) for w in att]
     # the join the wages process uses finds every line
-    n = db.execute(text("""SELECT COUNT(*) FROM ATTEN a JOIN Atten_LayOff l ON a.WDate = l.WDate AND a.WShift = l.WShift
-        AND a.emp_code = l.ECode AND a.entry_id = l.Entry_ID WHERE l.WDate = :d AND l.WShift = :s AND l.DeptCode = :p
+    day = date.fromisoformat(key["wdate"])
+    ww._load_attendance(db.connection(), BRANCH, day, day)
+    n = db.execute(text("""SELECT COUNT(*) FROM _wa a JOIN Atten_LayOff l ON a.WDate = l.WDate AND a.WShift = l.WShift
+        AND a.emp_code = l.ECode WHERE l.WDate = :d AND l.WShift = :s AND l.DeptCode = :p
         AND l.OcpCode = :o"""), {"d": key["wdate"], "s": key["wshift"], "p": key["dept_code"], "o": key["ocp_code"]}).scalar()
     assert n == len(att)
 

@@ -1,11 +1,11 @@
 """
 Winsome Entries > Layoff Entry — port of the legacy Smart-Eye Winsome form FrmLayOff onto the mirrored table
-Atten_LayOff. The Winsome wages process (winsome_wages_process.sql) copies Layoff_HR into ATTEN by
-WDate + WShift + ECode + Entry_ID and pays those hours at half rate instead of full.
+Atten_LayOff. The Winsome wages process (winsome_wages_process.sql) matches Layoff_HR to the attendance by
+WDate + WShift + ECode and pays those hours at half rate instead of full.
 
 As in legacy, an entry is a document keyed by (WDate, WShift, DeptCode, OcpCode): Fill lists the workers of the
-processed attendance (ATTEN) with the LOF Hr typed on top, the hours are adjusted per worker, and saving deletes
-the document and re-inserts its lines. Everything but the hours is read here from ATTEN, never from the client.
+web attendance (daily_attendance, user 2026-12-22) with the LOF Hr typed on top, the hours are adjusted per worker, and saving deletes
+the document and re-inserts its lines. Everything but the hours is read here from daily_attendance, never from the client.
 
 Not in legacy: layoff hours can't exceed the hours worked (legacy gave layoff to workers out on gate pass), dates
 in a locked wages period are refused (same check as the Attendance Process), and an entry can be deleted.
@@ -19,7 +19,7 @@ from src.authorization.utils import get_current_user_with_refresh
 from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
 from src.hrms.winsomeAttendanceProcess import _date, _locked
-from src.hrms.winsomeWagesProcess import _scope
+from src.hrms.winsomeWagesProcess import _scope, web_atten_sql
 
 router = APIRouter()
 
@@ -28,10 +28,13 @@ IS_LOCKED = """EXISTS (SELECT 1 FROM PaySalaryPeriod p WHERE p.Code LIKE 'P%' AN
                AND p.FromDate <= {d} AND p.ToDate >= {d})"""
 
 # legacy view AttendanceReport, the columns Fill reads (its inner joins drop unmapped rows)
-ATTEN_SQL = text("""
-    SELECT a.entry_id, a.emp_code AS ecode, e.EName AS ename, e.Grade AS grade, a.work_type, a.Work_HR AS work_hr,
+_DAY_IDS = """SELECT MAX(x.daily_atten_id) AS id FROM daily_attendance x JOIN spell_mst s ON s.spell_id = x.spell_id
+              WHERE x.branch_id = :b AND x.attendance_date = :d AND s.spell_code = :s AND x.is_active = 1
+                AND CAST(x.status_id AS UNSIGNED) = 3 GROUP BY x.eb_id"""
+ATTEN_SQL = text(f"""
+    SELECT a.entry_id, a.emp_code AS ecode, e.EName AS ename, e.Grade AS grade, a.Work_Type AS work_type, a.Work_HR AS work_hr,
            o.DeptName AS dept_name, o.OCPName AS ocp_name
-    FROM ATTEN a
+    FROM ({web_atten_sql(_DAY_IDS)}) a
     JOIN PayOEMP e ON e.ECode = a.emp_code
     JOIN ODPT o ON o.DeptCode = a.dept_code AND o.OCPCode = a.ocp_code
     JOIN OUNIT u ON u.UCode = a.WUnit
@@ -150,8 +153,9 @@ def layoff_fill(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Fill button: workers of the processed attendance for a date, shift, department and occupation."""
-    k = _key(_scope(request.query_params.get("branch_id")), request.query_params)
+    """Fill button: workers of the approved daily attendance for a date, shift, department and occupation."""
+    k = {**_key(_scope(request.query_params.get("branch_id")), request.query_params),
+         "b": int(request.query_params["branch_id"])}
     try:
         rows = [{c: ln[c] for c in ("entry_id", "ecode", "ename", "grade", "work_type", "work_hr")}
                 for ln in _lines(db.execute(ATTEN_SQL, k))]
@@ -169,7 +173,7 @@ def layoff_save(
     """Replace one document. Body: {branch_id, wdate, wshift, dept_code, ocp_code, edit: bool,
     lines: [{ecode, layoff_hr}]}. Without `edit` an existing document is not overwritten."""
     body = parse_json_body(request)
-    k = _key(_scope(body.get("branch_id")), body)
+    k = {**_key(_scope(body.get("branch_id")), body), "b": int(body["branch_id"])}
     lines = body.get("lines") or []
     if not lines:
         raise HTTPException(status_code=400, detail="Kindly enter at least one employee entry")
@@ -184,7 +188,7 @@ def layoff_save(
             code = str(ln.get("ecode") or "").strip()
             w = workers.get(code)
             if w is None:
-                raise HTTPException(status_code=400, detail=f"Line {no}: {code} is not in the processed attendance of "
+                raise HTTPException(status_code=400, detail=f"Line {no}: {code} is not in the approved daily attendance of "
                                                             "this date, shift, department and occupation")
             if code in seen:
                 raise HTTPException(status_code=400, detail=f"Line {no}: {code} is entered twice")

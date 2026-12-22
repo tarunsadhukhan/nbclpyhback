@@ -15,6 +15,10 @@
 -- for those periods). ponytail: SP_GenInterest_LastEMI's INSERT is not ported - it only fires for
 -- rows with PayWages.PFLoanCap > 0, which the chain sets only up to 31/03/2025 (its DELETE is kept).
 -- Not ported either: the ATTEN *_Amt columns of _Daily (no step reads them back).
+--
+-- Attendance comes straight from daily_attendance (user, 2026-12-22): the caller first creates the temporary
+-- tables _wa (the period, one row per worker / date / shift, in the ATTEN column names) and _wl (each worker's
+-- last department / occupation per work type). ATTEN itself is neither read nor written here.
 -- =====================================================================================
 
 SET SESSION div_precision_increment = 30;
@@ -40,12 +44,9 @@ JOIN (SELECT ECode, MAX(EffDate) EffDate FROM PayODARate WHERE EffDate <= @t GRO
 DROP TEMPORARY TABLE IF EXISTS _w_rate_pf;
 CREATE TEMPORARY TABLE _w_rate_pf (KEY (ECode)) AS SELECT ECode, PF FROM _w_rate;
 
--- ---------- _Daily: layoff hours into ATTEN --------------------------------------------
-UPDATE ATTEN SET LayOff_HR = 0 WHERE WDate >= @f AND WDate <= @t;
-UPDATE ATTEN a JOIN Atten_LayOff l
-  ON a.WDate = l.WDate AND a.WShift = l.WShift AND a.emp_code = l.ECode AND a.entry_id = l.Entry_ID
-SET a.LayOff_HR = l.LayOff_HR
-WHERE a.WDate >= @f AND a.WDate <= @t;
+-- ---------- _Daily: layoff hours ---------------------------------------------------------
+UPDATE _wa a JOIN Atten_LayOff l ON a.WDate = l.WDate AND a.WShift = l.WShift AND a.emp_code = l.ECode
+SET a.LayOff_HR = LEAST(l.LayOff_HR, a.Work_HR);
 
 -- period attendance per worker and work type (the per-worker sub-selects of _GetAtten_DUTY/_OT)
 DROP TEMPORARY TABLE IF EXISTS _att;
@@ -58,7 +59,7 @@ SELECT emp_code ECode, UPPER(Work_Type) Work_Type,
        MAX(dept_code) dept_any, MAX(ocp_code) ocp_any,
        SUM(Work_HR > 0) worked,
        SUM(IF(Work_HR > 0, (Work_HR + Night_HR) / 8.00, 0)) wday
-FROM ATTEN WHERE WDate >= @f AND WDate <= @t AND Work_Type IN ('DUTY', 'OT')
+FROM _wa WHERE Work_Type IN ('DUTY', 'OT')
 GROUP BY emp_code, UPPER(Work_Type);
 DROP TEMPORARY TABLE IF EXISTS _att2;
 CREATE TEMPORARY TABLE _att2 (KEY (ECode, Work_Type)) AS SELECT * FROM _att;
@@ -86,10 +87,7 @@ INSERT INTO PayWages
    TP, RecNo, ECode, EName, Grade, EGroup, SubGroup, DOB, DOJ, Active, RestDay, PaySlipType,
    Work_HR, NS_HR, LayOff_HR, OPF, OESI, OPTax, OHRD_All, CreateDate, PCName)
 SELECT e.CompCode, e.Location, @u, YEAR(@f), MONTH(@f), RIGHT(@p, 2), @p, @t,
-       IFNULL(a.dept, IFNULL((SELECT x.dept_code FROM ATTEN x WHERE x.WDate <= @t AND x.Work_Type = 'DUTY' AND x.Work_HR > 0
-                              AND x.emp_code = e.ECode ORDER BY x.WDate DESC, x.dept_code DESC, x.ocp_code DESC LIMIT 1), '')),
-       IFNULL(a.ocp, IFNULL((SELECT x.ocp_code FROM ATTEN x WHERE x.WDate <= @t AND x.Work_Type = 'DUTY' AND x.Work_HR > 0
-                             AND x.emp_code = e.ECode ORDER BY x.WDate DESC, x.dept_code DESC, x.ocp_code DESC LIMIT 1), '')),
+       COALESCE(a.dept, wl.dept_code, e.DeptCode, ''), COALESCE(a.ocp, wl.ocp_code, e.OcpCode, ''),
        '', e.CardNo, e.ECode, e.EName, e.Grade, e.EGroup, e.SubGroup, e.DoB, e.DoJ, e.Active, e.RestDay, 'WAGES',
        IFNULL(a.hr, 0) + IFNULL((SELECT SUM(Adj_HR) FROM PayM_AdjHR WHERE FNEDate = @t AND ECode = e.ECode), 0),
        IFNULL(a.ns, 0), IFNULL(a.lo, 0),
@@ -97,10 +95,11 @@ SELECT e.CompCode, e.Location, @u, YEAR(@f), MONTH(@f), RIGHT(@p, 2), @p, @t,
 FROM PayOEMP e
 LEFT JOIN _w_rate r ON r.ECode = e.ECode AND r.EffDate <= @t
 LEFT JOIN _att a ON a.ECode = e.ECode AND a.Work_Type = 'DUTY'
+LEFT JOIN _wl wl ON wl.emp_code = e.ECode AND wl.Work_Type = 'DUTY'
 WHERE e.CompCode = @c AND e.Location = @l
-  AND e.ECode IN (SELECT emp_code FROM ATTEN WHERE WDate >= @f AND WDate <= @t AND Work_HR > 0 AND Work_Type = 'DUTY'
-                  UNION ALL SELECT ECode FROM PayM_Adjustment WHERE FNEDate = @t AND AdjPF > 0
-                  UNION ALL SELECT ECode FROM PayJOLeave WHERE DocStatus = 'OPEN' AND FNEDate = @t AND (CL > 0 OR PL > 0))
+  AND (a.worked > 0
+       OR e.ECode IN (SELECT ECode FROM PayM_Adjustment WHERE FNEDate = @t AND AdjPF > 0
+                  UNION ALL SELECT ECode FROM PayJOLeave WHERE DocStatus = 'OPEN' AND FNEDate = @t AND (CL > 0 OR PL > 0)))
 ORDER BY e.ECode;
 
 UPDATE PayWHoliday h JOIN PayOEMP e ON h.ECode = e.ECode SET h.ORGECode = e.ORGECode
@@ -183,18 +182,16 @@ INSERT INTO PayWages
    TP, RecNo, ECode, EName, Grade, EGroup, SubGroup, DOB, DOJ, Active, RestDay, PaySlipType,
    OT_HR, NS_HR, LayOff_HR, CreateDate, PCName)
 SELECT e.CompCode, e.Location, @u, YEAR(@f), MONTH(@f), RIGHT(@p, 2), @p, @t,
-       IFNULL(a.dept, IFNULL((SELECT x.dept_code FROM ATTEN x WHERE x.WDate <= @t AND x.Work_Type = 'OT' AND x.Work_HR > 0
-                              AND x.emp_code = e.ECode ORDER BY x.WDate DESC, x.dept_code DESC, x.ocp_code DESC LIMIT 1), '')),
-       IFNULL(a.ocp, IFNULL((SELECT x.ocp_code FROM ATTEN x WHERE x.WDate <= @t AND x.Work_Type = 'OT' AND x.Work_HR > 0
-                             AND x.emp_code = e.ECode ORDER BY x.WDate DESC, x.dept_code DESC, x.ocp_code DESC LIMIT 1), '')),
+       COALESCE(a.dept, wl.dept_code, e.DeptCode, ''), COALESCE(a.ocp, wl.ocp_code, e.OcpCode, ''),
        '', e.CardNo, e.ECode, e.EName, e.Grade, e.EGroup, e.SubGroup, e.DoB, e.DoJ, e.Active, e.RestDay, 'OT',
        IFNULL(a.hr, 0), IFNULL(a.ns, 0), IFNULL(a.lo, 0), NOW(), 'PROCESSED'
 FROM PayOEMP e
 LEFT JOIN _w_rate r ON r.ECode = e.ECode AND r.EffDate <= @f
 LEFT JOIN _att a ON a.ECode = e.ECode AND a.Work_Type = 'OT'
+LEFT JOIN _wl wl ON wl.emp_code = e.ECode AND wl.Work_Type = 'OT'
 WHERE e.CompCode = @c AND e.Location = @l
-  AND e.ECode IN (SELECT emp_code FROM ATTEN WHERE WDate >= @f AND WDate <= @t AND Work_HR > 0 AND Work_Type = 'OT'
-                  UNION ALL SELECT ECode FROM PayM_Adjustment WHERE FNEDate = @t AND AdjNPF > 0)
+  AND (a.worked > 0
+       OR e.ECode IN (SELECT ECode FROM PayM_Adjustment WHERE FNEDate = @t AND AdjNPF > 0))
 ORDER BY e.ECode;
 
 DROP TEMPORARY TABLE IF EXISTS _hol;
@@ -242,8 +239,8 @@ UPDATE PayWages w JOIN PayOEMP e ON w.ECode = e.ECode SET w.OrgECode = e.ORGECod
 WHERE w.EDate = @t AND w.PaySlipType = 'OT';
 
 -- SP_WagesProcessing: department of rows still on DeptCode '0'
-UPDATE PayWages w JOIN (SELECT emp_code, MIN(dept_code) DeptCode, MIN(ocp_code) OccpCode FROM ATTEN
-                        WHERE WDate >= @f AND WDate <= @t GROUP BY emp_code) a ON w.ECode = a.emp_code
+UPDATE PayWages w JOIN (SELECT emp_code, MIN(dept_code) DeptCode, MIN(ocp_code) OccpCode FROM _wa
+                        GROUP BY emp_code) a ON w.ECode = a.emp_code
 SET w.DeptCode = a.DeptCode, w.OccpCode = a.OccpCode
 WHERE w.EDate = @t AND w.DeptCode = '0';
 
@@ -253,12 +250,11 @@ DROP TEMPORARY TABLE IF EXISTS _ar;
 CREATE TEMPORARY TABLE _ar (KEY (WDate, MainShift, ECode)) AS
 SELECT a.WDate, s.DES MainShift, e.ECode, e.EName, o.RateType OCPRateType, a.Work_Type, a.dept_code, a.ocp_code,
        a.Work_HR, a.Night_HR, a.LayOff_HR, a.Job1_code, a.mch1_code
-FROM ATTEN a
+FROM _wa a
 JOIN PayOEMP e ON a.emp_code = e.ECode
 JOIN ODPT o ON a.dept_code = o.DeptCode AND a.ocp_code = o.OCPCode
 JOIN Shift s ON a.WShift = s.SHIFTMSTID
-JOIN OUNIT u ON a.WUnit = u.UCode
-WHERE a.WDate >= @f AND a.WDate <= @t;
+JOIN OUNIT u ON a.WUnit = u.UCode;
 DROP TEMPORARY TABLE IF EXISTS _ar2;
 CREATE TEMPORARY TABLE _ar2 (KEY (WDate, MainShift, mch1_code)) AS SELECT * FROM _ar;
 
