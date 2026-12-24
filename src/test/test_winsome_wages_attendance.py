@@ -61,3 +61,14 @@ def test_export_returns_every_register_column(db):
     if not rows:
         pytest.skip("period not processed")
     assert set(rows[0]) == set(ww.EXPORT_COLUMNS)
+
+
+def test_full_export_has_every_paywages_column(db):
+    request = SimpleNamespace(query_params={"branch_id": "110", "pcode": "P20261201"})
+    out = ww.winsome_wages_export_full(request, db, {})
+    if not out["data"]:
+        pytest.skip("period not processed")
+    assert out["columns"][:4] == ["CompCode", "Location", "UnitCode", "WYear"] and out["columns"][-1] == "UserName"
+    assert all(len(r) == len(out["columns"]) for r in out["data"])
+    assert 0 < out["persons_worked"] <= len({r[out["columns"].index("ECode")] for r in out["data"]})
+    assert set(out["date_columns"] + out["datetime_columns"]) <= set(out["columns"])

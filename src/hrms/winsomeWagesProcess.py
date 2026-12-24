@@ -15,7 +15,8 @@ Legacy guard kept: a period whose bank file was generated (PayWagesH row) cannot
 ponytail: "Lock Period" (SP_WagesProcessingH, bank file) and the Learner / Staff Salary STypes are not ported.
 """
 
-from datetime import date
+from datetime import date, datetime
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -48,6 +49,15 @@ def _scope(branch_id) -> tuple[str, str]:
     if not scope:
         raise HTTPException(status_code=400, detail="Select the Winsome MILL branch in the sidebar")
     return scope
+
+
+def _cell(v):
+    """One PayWages value for the Excel download; blank text becomes an empty cell."""
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, (date, datetime)):
+        return v.isoformat()
+    return (v.strip() or None) if isinstance(v, str) else v
 
 
 def _period(db: Session, loc: str, pcode) -> dict:
@@ -262,20 +272,51 @@ def winsome_wages_result(
     return {"data": _json_rows(rows), "total": int(total or 0), "totals": _json_rows(totals)[0]}
 
 
+def _persons_worked(db: Session, k: dict) -> int:
+    """Workers with work or OT hours in the period; one with both a WAGES and an OT slip counts once."""
+    return int(db.execute(text("""
+        SELECT COUNT(DISTINCT ECode) FROM PayWages
+        WHERE CompCode = :c AND Location = :l AND PCode = :p AND EDate = :t AND (Work_HR > 0 OR OT_HR > 0)
+    """), k).scalar() or 0)
+
+
+@router.get("/winsome_wages_export_full")
+def winsome_wages_export_full(
+    request: Request,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Every PayWages column of one period, in table order, for the Excel download (layout of the legacy
+    PayWages workbook). Rows are arrays matching `columns`; `date_columns` / `datetime_columns` are ISO text."""
+    comp, loc = _scope(request.query_params.get("branch_id"))
+    p = _period(db, loc, request.query_params.get("pcode"))
+    k = {"c": comp, "l": loc, "p": p["code"], "t": p["to_date"]}
+    result = db.execute(text("""
+        SELECT * FROM PayWages WHERE CompCode = :c AND Location = :l AND PCode = :p AND EDate = :t
+        ORDER BY DeptCode, OccpCode, ECode, PaySlipType
+    """), k)
+    columns = list(result.keys())
+    return {"columns": columns, "data": [[_cell(v) for v in r] for r in result.fetchall()],
+            "date_columns": ["EDate", "DoB", "DoJ"], "datetime_columns": ["CreateDate", "UpdatedDate"],
+            "persons_worked": _persons_worked(db, k),
+            "period": {"code": p["code"], "name": p["name"], "to_date": p["to_date"].isoformat()}}
+
+
 @router.get("/winsome_wages_export")
 def winsome_wages_export(
     request: Request,
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Every processed row of one period for the Excel / PDF wages register (same columns as NBJCL)."""
+    """Every processed row of one period for the PDF wages register (same columns as NBJCL)."""
     comp, loc = _scope(request.query_params.get("branch_id"))
     p = _period(db, loc, request.query_params.get("pcode"))
+    k = {"c": comp, "l": loc, "p": p["code"], "t": p["to_date"]}
     rows = db.execute(text(f"""
         SELECT {", ".join(EXPORT_EXPR.get(c, c) for c in EXPORT_COLUMNS)} FROM PayWages
         WHERE CompCode = :c AND Location = :l AND PCode = :p AND EDate = :t
         ORDER BY PaySlipType DESC, SrlNo, ECode
-    """), {"c": comp, "l": loc, "p": p["code"], "t": p["to_date"]})
-    return {"data": _json_rows(rows), "period": {"code": p["code"], "name": p["name"],
+    """), k)
+    return {"data": _json_rows(rows), "persons_worked": _persons_worked(db, k), "period": {"code": p["code"], "name": p["name"],
                                                  "from_date": p["from_date"].isoformat(),
                                                  "to_date": p["to_date"].isoformat()}}
