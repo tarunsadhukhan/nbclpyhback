@@ -13,4 +13,4 @@ docker-backup/
 dbqueries/env/
 
 # SQL Server login
-.sqlserver.env
+sqlserver.env
