@@ -240,8 +240,9 @@ def _fortnight(db, b, f, t, extra, merge: bool, filters: dict | None = None):
     for r in rows:
         r["hrs"] = r["work_hr"] if merge else r["shift_hr"] - r["gp_hr"]
         r["k_dept"] = f"{r['dept_code']} {r['dept_name']}"
-    det = _pivot_dates(rows, ["k_dept", "ecode", "ename", "work_type"], "hrs", days)
-    det.sort(key=lambda d: (d["k_dept"], d["ecode"], d["work_type"]))
+    det = _pivot_dates(rows, ["k_dept", "egroup", "ecode", "ename", "work_type"], "hrs", days)
+    # the legacy MERGE print lists a department's workers by category, then code
+    det.sort(key=lambda d: (d["k_dept"], d["egroup"] if merge else "", d["ecode"], d["work_type"]))
     # Sl No restarts per department; every line (DUTY and OT) gets its own number
     prev, n = None, 0
     for d in det:
@@ -389,7 +390,7 @@ def occupation_summary(db, b, f, t, extra):
 
 def absenting_list(db, b, f, t, extra):
     """DeptWiseAbsentList_NJB: active workers with no duty in the period, with their last department
-    and the fortnight their last duty fell in. Workers who never attended are left out, as in legacy."""
+    (on every row) and the fortnight their last duty fell in. Workers who never attended are left out, as in legacy."""
     cards = _card_numbers(db)
     rows = db.execute(text("""
         SELECT o.emp_code AS ecode,
@@ -411,13 +412,15 @@ def absenting_list(db, b, f, t, extra):
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
         WHERE o.branch_id = :b AND o.active = 1 AND IFNULL(o.emp_code, '') <> '' AND l.last_date < :f
     """), {"b": b, "f": f})
-    det = [{"k_dept": r.dcode or "", "ecode": r.ecode, "card": cards.get(r.ecode, ""), "cat": r.cat,
+    det = [{"k_dept": r.dcode or "", "grp": r.dcode or "", "ecode": r.ecode, "card": cards.get(r.ecode, ""), "cat": r.cat,
             "ename": r.ename or "", "last_date": _dmy(r.last_date), "fne_date": _dmy(r.fne_date)} for r in rows]
     det.sort(key=lambda d: (d["k_dept"], d["ecode"]))
     cols = [_col("grp", "D.Code", width=100), _col("ecode", "ECode", width=160), _col("card", "CardNo", width=100),
             _col("cat", "CAT", width=60), _col("ename", "EName", width=240), _col("last_date", "Last Duty", width=110),
             _col("fne_date", "Last FNEDate", width=120), _num("count", "Count", 80)]
-    return cols, _layout(det, [lambda d: d["k_dept"]], [], "grp", "ecode", count_field="count")
+    out = _layout(det, [lambda d: d["k_dept"]], [], "grp", "ecode", count_field="count")
+    # as in legacy the department code is on every worker's row, so its header rows go
+    return cols, [r for r in out if r.keys() != {"grp"}]
 
 
 def leave_register(db, b, f, t, extra):

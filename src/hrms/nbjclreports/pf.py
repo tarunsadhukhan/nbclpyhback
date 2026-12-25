@@ -373,13 +373,15 @@ def esi_statement(db, b, f, t, extra):
 
 def ptax_statement(db, b, f, t, extra):
     """PTaxSummary_ANG: employees and P.Tax deducted per slab for the month of the To date (slabs of
-    PayOMiscRate in force on the To date; an employee with no P.Tax counts in the nil slab)."""
+    PayOMiscRate in force on the To date; an employee with no P.Tax counts in the nil slab). Every slab is
+    listed, with 0 when nobody falls in it."""
     comp, loc = _scope(b)
     rows = db.execute(text("""
-        SELECT r.FRate, r.SRate, r.FRate_HR, COUNT(x.ECode) emp, SUM(x.ptax) ptax
-        FROM (SELECT ECode, SUM(PTax_Amt) ptax FROM paywages
+        SELECT r.FRate, r.SRate, r.FRate_HR, COUNT(x.ECode) emp, IFNULL(SUM(x.ptax), 0) ptax
+        FROM PayOMiscRate r
+        LEFT JOIN (SELECT ECode, SUM(PTax_Amt) ptax FROM paywages
               WHERE CompCode = :c AND Location = :l AND YEAR(EDate) = :y AND MONTH(EDate) = :m GROUP BY ECode) x
-        JOIN PayOMiscRate r ON r.FRate_HR = x.ptax
+          ON r.FRate_HR = x.ptax
         WHERE r.Location = :l AND r.All_Type = 'PTAX'
           AND r.EffDate = (SELECT MAX(EffDate) FROM PayOMiscRate
                            WHERE Location = :l AND All_Type = 'PTAX' AND EffDate <= :t)
