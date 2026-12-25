@@ -9,7 +9,7 @@ rows out in Python: group headers, details, "Total" rows per group and a "Grand 
 in display order, so one generic page (ReportPanel, scroll mode) can show and export any of them.
 
 Legacy -> tenant mapping: ATTEN = daily_attendance (approved, active); WShift = spell_mst.spell_code;
-MainShift = shift_mst.shift_name; work type DUTY / OT = attendance_type R / O; Shift_HR = spell_hours;
+MainShift = shift_mst.shift_name; work type DUTY / OT / VOUCHER = attendance_type R / O / C; Shift_HR = spell_hours;
 GatePass_HR = idle_hours; Work_HR = working_hours - idle_hours (working_hours is gross, i.e. legacy
 Work_HR + GatePass_HR); Night_HR = 0.5 for a full night (C)
 spell; dept / occupation = worked department / designation; EGroup = category_mst.cata_desc.
@@ -59,7 +59,7 @@ def _attendance(db: Session, branch_id: int, f: date, t: date, *, shift: str = "
                          NULLIF(TRIM(p.last_name), '')) AS ename,
                IFNULL(d.dept_code, '') AS dept_code, IFNULL(d.dept_desc, '') AS dept_name,
                IFNULL(g.desig, '') AS desig,
-               CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT'
+               CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT' WHEN 'C' THEN 'VOUCHER'
                     ELSE IFNULL(da.attendance_type, '') END AS work_type,
                IFNULL(da.spell_hours, 0) AS shift_hr, IFNULL(da.idle_hours, 0) AS gp_hr,
                IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr,
@@ -231,9 +231,12 @@ def work_type_details(db, b, f, t, extra):
     return cols, _layout(det, [lambda d: d["k_ds"], lambda d: d["k_dept"], lambda d: d["k_desig"]], sums, "grp", "ecode")
 
 
-def _fortnight(db, b, f, t, extra, merge: bool):
+def _fortnight(db, b, f, t, extra, merge: bool, filters: dict | None = None):
     days = _days(f, t)
-    rows = _attendance(db, b, f, t, shift=extra)
+    flt = filters or {}
+    ecode, wtype = flt.get("ecode", "").upper(), flt.get("wtype", "")
+    rows = [r for r in _attendance(db, b, f, t, shift=extra, dept=flt.get("dept", ""))
+            if ecode in (r["ecode"] or "").upper() and (not wtype or r["work_type"] == wtype)]
     for r in rows:
         r["hrs"] = r["work_hr"] if merge else r["shift_hr"] - r["gp_hr"]
         r["k_dept"] = f"{r['dept_code']} {r['dept_name']}"
@@ -247,7 +250,7 @@ def _fortnight(db, b, f, t, extra, merge: bool):
     sums = [f"d{i}" for i in range(len(days))] + ["total"]
     cols = [_col("grp", "Department", width=190), _col("slno", "Sl No", width=70), _col("ecode", "ECode", width=90),
             _col("ename", "EName", width=200),
-            _col("work_type", "WType", width=70), *_day_cols(days), _num("total", "Total")]
+            _col("work_type", "WType", width=100), *_day_cols(days), _num("total", "Total")]
     return cols, _layout(det, [lambda d: d["k_dept"]], sums, "grp", "ecode")
 
 
@@ -256,9 +259,10 @@ def fortnight_wise(db, b, f, t, extra):
     return _fortnight(db, b, f, t, extra, merge=False)
 
 
-def fortnight_wise_merge(db, b, f, t, extra):
-    """AttendanceRegisterFortNightWiseMERGE_NJB (proc ATTN_Register_Merge): hours per day = work hours."""
-    return _fortnight(db, b, f, t, extra, merge=True)
+def fortnight_wise_merge(db, b, f, t, extra, filters=None):
+    """AttendanceRegisterFortNightWiseMERGE_NJB (proc ATTN_Register_Merge): hours per day = work hours.
+    `filters`: dept (code), ecode (part of the code) and wtype (DUTY / OT / VOUCHER)."""
+    return _fortnight(db, b, f, t, extra, merge=True, filters=filters)
 
 
 def fortnight_shift_wise(db, b, f, t, extra):
@@ -485,7 +489,7 @@ def worker_wise_hours(db, b, f, t, extra):
         d["grp"] = d["ecode"]
     sums = [f"d{i}" for i in range(len(days))] + ["total"]
     cols = [_col("grp", "ECode", width=110), _col("ename", "EName", width=210), _col("dept", "Dept", width=180),
-            _col("work_type", "WType", width=80), *_day_cols(days, 62), _num("total", "Total", 90)]
+            _col("work_type", "WType", width=100), *_day_cols(days, 62), _num("total", "Total", 90)]
     return cols, _layout(det, [], sums, "grp", "ename")
 
 
@@ -704,7 +708,8 @@ def _hands_ho_input_list():
 REPORTS: dict[str, dict] = {
     "attendanceWorkTypeWiseDetails": {"span": "day", "title": "Attendance Work Type Wise Details", "dates": "range", "extra": "shift", "build": work_type_details},
     "attendanceFortNightWise": {"title": "Attendance Fort Night Wise", "dates": "range", "extra": "shift", "build": fortnight_wise},
-    "attendanceFortNightWiseMerge": {"title": "Attendance Fort Night Wise MERGE", "dates": "range", "extra": "shift", "build": fortnight_wise_merge},
+    "attendanceFortNightWiseMerge": {"title": "Attendance Fort Night Wise MERGE", "dates": "range", "extra": "shift", "build": fortnight_wise_merge,
+                                     "filters": ("dept", "ecode", "wtype")},
     "attendanceFortNightWiseShiftWise": {"title": "Attendance Fort Night Wise Shift Wise", "dates": "range", "extra": "shift", "build": fortnight_shift_wise},
     "workmenSMusterRollRegisterOfAdultWorkers": {"title": "Workmen's Muster Roll - Register Of Adult Workers", "dates": "range", "extra": None, "build": muster_roll},
     "attendanceRegisterManual": {"span": "day", "title": "Attendance Register (MANUAL)", "dates": "range", "extra": "shift", "build": manual_register},
@@ -725,6 +730,9 @@ REPORTS: dict[str, dict] = {
                              "load_inputs": _hands_ho_inputs, "save_inputs": _hands_ho_save},
 }
 EXTRA_LABELS = {"shift": "Shift", "dept": "Department", "main_shift": "Main Shift"}
+# further filters of a report (its "filters"), sent as query parameters of these names; no options = text box
+FILTER_LABELS = {"dept": "Department", "ecode": "ECode", "wtype": "WType"}
+WORK_TYPES = ("DUTY", "OT", "VOUCHER")
 
 
 # ─── Endpoints ─────────────────────────────────────────────────────────────
@@ -818,9 +826,13 @@ def attendance_register_setup(
         SELECT dept_code, dept_desc FROM dept_mst WHERE branch_id = :b AND IFNULL(dept_code, '') <> ''
         ORDER BY dept_code"""), {"b": branch_id})]
     options = {"shift": [{"value": s, "label": s} for s in shifts],
-               "main_shift": [{"value": s, "label": s} for s in main], "dept": depts}
+               "main_shift": [{"value": s, "label": s} for s in main], "dept": depts,
+               "wtype": [{"value": w, "label": w} for w in WORK_TYPES]}
     reports = {k: {"title": v["title"], "dates": v["dates"], "span": v.get("span", "fortnight"),
                    "fill_page": v.get("fill_page", False), "inputs": _inputs_of(v),
+                   "filters": [{"name": n, "label": FILTER_LABELS[n],
+                                **({"options": [{"value": "", "label": "All"}, *options[n]]} if n in options else {})}
+                               for n in v.get("filters", ())],
                    "extra": ({"label": EXTRA_LABELS[v["extra"]],
                               "options": [{"value": "", "label": "All"}, *options[v["extra"]]]} if v["extra"] else None)}
                for k, v in REPORTS.items()}
@@ -851,6 +863,8 @@ def attendance_register_report(
     if (t - f).days > 92:
         raise HTTPException(status_code=400, detail="Select a period of three months or less")
     kwargs = {"inputs": read_inputs(request, spec)} if _inputs_of(spec) else {}
+    if spec.get("filters"):
+        kwargs["filters"] = {n: (request.query_params.get(n) or "").strip() for n in spec["filters"]}
     try:
         built = spec["build"](db, int(branch_id), f, t, (extra or "").strip(), **kwargs)
     except HTTPException:
