@@ -17,7 +17,9 @@ from src.mobileapp.src.employees.query import ATTENDANCE_ELIGIBLE_SQL, VOUCHER_O
     (1, 35, 1, 0),                                   # joined
     (0, 39, 1, 1), (0, 41, 1, 1), (0, 42, 1, 1),     # resigned, terminated, retired
     (0, 46, 0, 0), (1, 46, 0, 0),                    # blacklisted
-    (1, 1, 0, 0), (1, 21, 0, 0), (0, 35, 0, 0),      # open, draft, deleted
+    (1, 42, 1, 1),                                   # retired, flag never cleared
+    (0, 35, 1, 1), (0, 4, 1, 1), (0, None, 1, 1),    # active = 0, any other status
+    (1, 1, 0, 0), (1, 21, 0, 0),                     # open, draft
 ])
 def test_who_is_eligible(active, status, eligible, voucher):
     row = sqlite3.connect(":memory:").execute(

@@ -1,8 +1,10 @@
-# Resigned (39), Terminated (41), Retired (42): HR has made them inactive, but
-# they may still be marked for attendance -- as Voucher ('C') only. Blacklisted
-# (46) and never-joined statuses are deliberately not here. Expects alias p =
-# hrms_ed_personal_details.
-VOUCHER_ONLY_SQL = "p.status_id IN (39, 41, 42)"
+# Inactive employees may still be marked for attendance -- as Voucher ('C')
+# only. Inactive = Resigned (39), Terminated (41) or Retired (42), whatever the
+# active flag says (most retired rows still have active = 1), or active = 0 in
+# any other status. Blacklisted (46) is deliberately not here. Expects alias
+# p = hrms_ed_personal_details.
+VOUCHER_ONLY_SQL = ("(p.status_id IN (39, 41, 42) "
+                    "OR (p.active = 0 AND COALESCE(p.status_id, 0) <> 46))")
 
 # Who attendance accepts: JOINED, plus the voucher-only people above.
 ATTENDANCE_ELIGIBLE_SQL = f"((p.active = 1 AND p.status_id = 35) OR {VOUCHER_ONLY_SQL})"
