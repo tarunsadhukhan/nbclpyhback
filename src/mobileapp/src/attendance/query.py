@@ -74,6 +74,7 @@ GET_ATTENDANCE_EB_ID = f"""
            COALESCE({VOUCHER_ONLY_SQL}, 0) AS voucher_only
     FROM daily_attendance da
     LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
+    LEFT JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
     WHERE da.daily_atten_id = %s
 """
 

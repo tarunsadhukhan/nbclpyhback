@@ -35,7 +35,7 @@ def get_employees():
         # will refuse. Without it (employee master) everyone active is listed.
         joined_only = request.args.get('joined') in ('1', 'true', 'yes')
         # &include_inactive=1 lists everyone attendance accepts, the inactive
-        # flagged voucher_only. Opt-in, so app versions that do not know the flag never see them.
+        # included. voucher_only flags them and the voucher categories. Opt-in, so app versions that do not know the flag never see them.
         where = "WHERE p.active = 1"
         if joined_only:
             where = ("WHERE " + Q.ATTENDANCE_ELIGIBLE_SQL
@@ -43,7 +43,7 @@ def get_employees():
                      else "WHERE p.active = 1 AND p.status_id = 35")
         db     = get_db()
         cursor = db.cursor(dictionary=True)
-        cursor.execute(Q.GET_ALL_EMPLOYEES.replace("WHERE p.active = 1", where))
+        cursor.execute(Q.for_tenant(cursor, Q.GET_ALL_EMPLOYEES.replace("WHERE p.active = 1", where)))
         rows = cursor.fetchall()
         cursor.close()
         db.close()
@@ -100,7 +100,7 @@ def get_employee_by_code(emp_code):
         cursor = db.cursor(dictionary=True)
         #print(f"[employees.get_employee_by_code] QUERY: {Q.GET_EMPLOYEE_BY_CODE}")
         #print(f"[employees.get_employee_by_code] PARAMS: emp_code={emp_code!r}, branch_id={branch_id!r}")
-        cursor.execute(Q.GET_EMPLOYEE_BY_CODE, (emp_code, branch_id))
+        cursor.execute(Q.for_tenant(cursor, Q.GET_EMPLOYEE_BY_CODE), (emp_code, branch_id))
         employee = cursor.fetchone()
         _row_log = ({**employee, 'photo_html': f'<{len(employee["photo_html"])} chars>'}
                     if employee and employee.get('photo_html') else employee)
@@ -147,8 +147,9 @@ def get_employee_by_code(emp_code):
             "department":             employee['department_name'] or '',
             "designation":            employee['designation_name'] or '',
             "branch_id":              employee['branch_id'],
-            # Inactive (active = 0): the app locks the entry to Voucher.
+            # Inactive, or a voucher category: the app locks the entry to Voucher.
             "voucher_only":           bool(employee['voucher_only']),
+            "voucher_note":           Q.voucher_note(employee),
             "photo_html":             employee.get('photo_html'),
             "default_department_id":  default_department_id,
             "default_designation_id": default_designation_id,

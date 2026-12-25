@@ -11,7 +11,7 @@ from datetime import datetime, date
 from flask import Blueprint, request, jsonify
 from src.mobileapp.db import get_db
 from src.mobileapp.src.utils import decode_image
-from src.mobileapp.src.employees.query import GET_ALL_EMPLOYEES_WITH_FACE, GET_EMPLOYEE_WITH_DETAILS, VOUCHER_ONLY_SQL
+from src.mobileapp.src.employees.query import GET_ALL_EMPLOYEES_WITH_FACE, GET_EMPLOYEE_WITH_DETAILS, INACTIVE_SQL, VOUCHER_ONLY_SQL, for_tenant, voucher_note
 from src.mobileapp.src.attendance import query as Q
 from src.mobileapp.src.attendance import face_cache
 from src.mobileapp.src.schemas.attendance import (MarkAttendanceSchema, ManualAttendanceSchema,
@@ -118,7 +118,7 @@ def _match_attendance_face(stored_encs, employees, live_enc):
     face; in one pass each would fail the other's MATCH_MARGIN. So inactive
     faces only count when no current employee matched, and in that second pass
     current employees still take part in the margin check."""
-    current = [i for i, e in enumerate(employees) if not e.get('voucher_only')]
+    current = [i for i, e in enumerate(employees) if not e.get('inactive')]
     emp, best_dist = None, 1.0
     if current:
         emp, best_dist = _match_face(stored_encs[current],
@@ -126,17 +126,17 @@ def _match_attendance_face(stored_encs, employees, live_enc):
     if emp is not None or len(current) == len(employees):
         return emp, best_dist
     left, left_dist = _match_face(stored_encs, employees, live_enc)
-    if left is not None and left.get('voucher_only'):
+    if left is not None and left.get('inactive'):
         return left, left_dist
     return None, best_dist
 
 
 def _voucher_only_conflict(att_type):
-    """Error message when an inactive employee's entry is not a Voucher, else None."""
+    """Error message when a voucher-only employee's entry is not a Voucher, else None."""
     if str(att_type or 'R').strip().upper() == 'C':
         return None
-    return ("Employee is inactive — only "
-            "Voucher attendance is allowed, not Regular or Over Time")
+    return ("Employee is inactive or in a voucher category — only Voucher "
+            "attendance is allowed, not Regular or Over Time")
 
 
 def _leave_payable(cursor, eb_id, att_date):
@@ -308,8 +308,8 @@ def mark_attendance():
               f"date={att_date} dept={department_id} shift={shift_id} desig={designation_id} "
               f"hrs={shift_hours}/{working_hours}/{idle_hours} geo={geo_location}")
 
-        # Leave rules are for current staff: unpaid leave demands OT, which an
-        # inactive employee may not have.
+        # No leave check for voucher-only people: unpaid leave demands OT, which
+        # they may not have.
         conflict = ((_voucher_only_conflict(att_type) if emp.get('voucher_only')
                      else _leave_conflict(cursor, eb_id, att_date, att_type))
                     or _spell_hours_conflict(cursor, eb_id, att_date, shift_id,
@@ -501,7 +501,7 @@ def mark_attendance_manual():
 
         db     = get_db()
         cursor = db.cursor(dictionary=True)
-        cursor.execute(GET_EMPLOYEE_WITH_DETAILS, (emp_code, branch_id))
+        cursor.execute(for_tenant(cursor, GET_EMPLOYEE_WITH_DETAILS), (emp_code, branch_id))
         employee = cursor.fetchone()
 
         if not employee:
@@ -543,7 +543,7 @@ def mark_attendance_manual():
             spell_cap = spell_row['working_hours'] if spell_row else None
 
         if data.get('offline_queued'):
-            # The device may not have known this person is inactive.
+            # The device may not have known this person is voucher-only.
             att_type = ('C' if employee['voucher_only'] else
                         _synced_att_type(cursor, eb_id, att_date, shift_id, att_type))
 
@@ -694,6 +694,7 @@ def check_face():
             "emp_name":    name,
             "photo_html":  photo_html_val,
             "voucher_only": bool(emp.get('voucher_only')),
+            "voucher_note": voucher_note(emp),
             "department":  emp['department_name'],
             "designation": emp['designation_name'],
             "confidence":  round((1 - best_dist) * 100, 1),
@@ -878,7 +879,7 @@ def attendance_report():
               -- moving it here would change the join, not add a filter.
               -- Inactive employees' vouchers are shown; their older Regular / OT
               -- rows stay hidden, as before.
-              AND (p.active = 1 OR ({VOUCHER_ONLY_SQL} AND da.attendance_type = 'C'))
+              AND (p.active = 1 OR ({INACTIVE_SQL} AND da.attendance_type = 'C'))
               AND COALESCE(CAST(da.status_id AS UNSIGNED), 0) NOT IN (4, 6)
         """
         # Copy, don't alias: the leave UNION below re-uses date_params, and every
@@ -1008,7 +1009,7 @@ def attendance_report():
         print("Executing attendance report SQL:", sql)
         print("With parameters:", params)
         
-        cursor.execute(sql, tuple(params))
+        cursor.execute(for_tenant(cursor, sql), tuple(params))
         rows = cursor.fetchall()
 
         # Machine numbers for every row, batched. This used to be one query per
@@ -1414,15 +1415,15 @@ def update_attendance(atten_id):
         db     = get_db()
         cursor = db.cursor(dictionary=True)
         # Fetch eb_id (needed to insert into daily_ebmc_attendance)
-        cursor.execute(Q.GET_ATTENDANCE_EB_ID, (atten_id,))
+        cursor.execute(for_tenant(cursor, Q.GET_ATTENDANCE_EB_ID), (atten_id,))
         row = cursor.fetchone()
         if not row:
             cursor.close(); db.close()
             return jsonify({'status': 'error',
                             'message': f'Attendance id {atten_id} not found'}), 404
         eb_id = row['eb_id']
-        # Inactive employee: a row may keep the type it already has (it can date
-        # from before they left) or become Voucher, never turn Regular / OT.
+        # Voucher-only employee: a row may keep the type it already has (it can
+        # date from before they became so) or become Voucher, never turn Regular / OT.
         if (row['voucher_only'] and str(att_type).strip().upper()
                 != str(row['attendance_type']).strip().upper()):
             conflict = _voucher_only_conflict(att_type)

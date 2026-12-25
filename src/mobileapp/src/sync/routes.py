@@ -22,7 +22,7 @@ from datetime import datetime, timedelta
 from flask import jsonify, request, send_from_directory
 
 from src.mobileapp.db import get_db
-from src.mobileapp.src.employees.query import ATTENDANCE_ELIGIBLE_SQL, VOUCHER_ONLY_SQL
+from src.mobileapp.src.employees.query import ATTENDANCE_ELIGIBLE_SQL, INACTIVE_SQL
 from src.mobileapp.src.sync import sync_bp
 
 # Bump this when the on-device .tflite weights change; the client re-pulls every
@@ -398,7 +398,7 @@ def sync_face_embeddings():
                 cursor.execute(f"""
                     SELECT DISTINCT f.eb_id FROM employee_face_mst f
                     INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
-                    WHERE f.active = 1 AND {VOUCHER_ONLY_SQL}
+                    WHERE f.active = 1 AND {INACTIVE_SQL}
                       AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
                                   WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
                 """, (branch_id,))

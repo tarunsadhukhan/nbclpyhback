@@ -1,4 +1,4 @@
-"""Inactive (active = 0) employees: Voucher attendance only.
+"""Inactive (active = 0) employees and voucher categories: Voucher attendance only.
 
 Run from the repo root: python -m pytest src/mobileapp/tests/test_voucher_only.py
 """
@@ -10,6 +10,7 @@ import pytest
 from flask import Flask
 
 from src.mobileapp.src.attendance import attendance as A
+from src.mobileapp.src.employees import query as EQ
 from src.mobileapp.src.employees.query import ATTENDANCE_ELIGIBLE_SQL, VOUCHER_ONLY_SQL
 
 
@@ -39,6 +40,8 @@ class _Cursor:
         self.log.append((sql, params))
 
     def fetchone(self):
+        if "INFORMATION_SCHEMA" in self.sql:
+            return {"n": 0}
         if self.sql in (A.GET_EMPLOYEE_WITH_DETAILS, A.Q.GET_ATTENDANCE_EB_ID):
             return self.row
         if "vw_leave_dates" in self.sql:
@@ -134,10 +137,39 @@ def test_face_match_prefers_current_employee(monkeypatch):
             return np.linalg.norm(encs - enc, axis=1)
     monkeypatch.setattr(A, "face_recognition", _FR)
     encs = np.array([[0.0, 0.0], [0.01, 0.0], [5.0, 0.0]])
-    people = [{"eb_id": 1, "voucher_only": True},    # old record of the same person
-              {"eb_id": 2, "voucher_only": False},   # rejoined under a new code
-              {"eb_id": 3, "voucher_only": True}]    # left for good
+    people = [{"eb_id": 1, "inactive": True},        # old record of the same person
+              {"eb_id": 2, "inactive": False},       # rejoined under a new code
+              {"eb_id": 3, "inactive": True}]        # left for good
     assert A._match_attendance_face(encs, people, np.array([0.0, 0.0]))[0]["eb_id"] == 2
     assert A._match_attendance_face(encs, people, np.array([5.0, 0.0]))[0]["eb_id"] == 3
     assert A._match_attendance_face(encs, people, np.array([2.5, 0.0]))[0] is None
     assert A._match_attendance_face(encs[2:], people[2:], np.array([5.0, 0.0]))[0]["eb_id"] == 3
+
+
+@pytest.mark.parametrize("has_column", [True, False])
+def test_voucher_category(monkeypatch, has_column):
+    """category_mst.vouchers = 1 -> voucher-only but not inactive; a tenant
+    without the column is unaffected."""
+    monkeypatch.setattr(EQ, "_category_flag", {})
+
+    class _Cur:
+        def execute(self, *_):
+            pass
+
+        def fetchone(self):
+            return {"n": int(has_column)}
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE category_mst (cata_id INT" + (", vouchers INT)" if has_column else ")"))
+    con.execute("INSERT INTO category_mst VALUES " + ("(99, 1), (84, 0)" if has_column else "(99), (84)"))
+    sql = EQ.for_tenant(_Cur(), f"SELECT {VOUCHER_ONLY_SQL}, {EQ.INACTIVE_SQL}, {ATTENDANCE_ELIGIBLE_SQL} "
+                        "FROM (SELECT 1 AS active, 35 AS status_id) p, (SELECT ? AS catagory_id) o")
+    assert con.execute(sql, (99,)).fetchone() == (int(has_column), 0, 1)
+    assert con.execute(sql, (84,)).fetchone() == (0, 0, 1)
+    assert con.execute(sql, (None,)).fetchone() == (0, 0, 1)
+
+
+def test_note_names_the_reason():
+    assert EQ.voucher_note({"voucher_only": 0}) is None
+    assert EQ.voucher_note({"voucher_only": 1, "inactive": 1, "category": "OUTSIDER"}).startswith("Inactive")
+    assert EQ.voucher_note({"voucher_only": 1, "inactive": 0, "category": "OUTSIDER"}).startswith("OUTSIDER")

@@ -22,7 +22,7 @@ import time
 import numpy as np
 
 from src.mobileapp.db import DB_CONFIG, current_db_name, get_db
-from src.mobileapp.src.employees.query import VOUCHER_ONLY_SQL
+from src.mobileapp.src.employees.query import INACTIVE_SQL, VOUCHER_ONLY_SQL, for_tenant
 
 
 # Bulk fetch *without* photo_html -- keeps the cache small.
@@ -38,13 +38,16 @@ _BULK_SQL = f"""
            f.face_embedding,
            s.sub_dept_desc AS department_name,
            d.desig         AS designation_name,
-           {VOUCHER_ONLY_SQL} AS voucher_only
+           {VOUCHER_ONLY_SQL} AS voucher_only,
+           {INACTIVE_SQL} AS inactive,
+           cm.cata_desc    AS category
     FROM employee_face_mst f
     INNER JOIN hrms_ed_official_details o ON f.eb_id = o.eb_id
     INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
     LEFT JOIN sub_dept_mst    s ON o.sub_dept_id    = s.sub_dept_id
     LEFT JOIN designation_mst d ON o.designation_id = d.designation_id
-    WHERE (p.active = 1 OR {VOUCHER_ONLY_SQL}) AND f.active = 1
+    LEFT JOIN category_mst   cm ON cm.cata_id       = o.catagory_id
+    WHERE (p.active = 1 OR {INACTIVE_SQL}) AND f.active = 1
 """
 
 # Fetch photo_html only for the matched employee (latest active face).
@@ -80,10 +83,11 @@ def _load(branch_id=None):
     branch are loaded so face matching is scoped to the selected branch."""
     db = get_db()
     cursor = db.cursor(dictionary=True)
+    bulk_sql = for_tenant(cursor, _BULK_SQL)
     if branch_id is not None:
-        cursor.execute(_BULK_SQL + " AND o.branch_id = %s", (branch_id,))
+        cursor.execute(bulk_sql + " AND o.branch_id = %s", (branch_id,))
     else:
-        cursor.execute(_BULK_SQL)
+        cursor.execute(bulk_sql)
     rows = cursor.fetchall()
     cursor.close()
     db.close()
@@ -111,6 +115,8 @@ def _load(branch_id=None):
             "department_name":  r["department_name"],
             "designation_name": r["designation_name"],
             "voucher_only":     bool(r["voucher_only"]),
+            "inactive":         bool(r["inactive"]),
+            "category":         r["category"],
         })
 
     if encs:
