@@ -86,11 +86,13 @@ def _opwg_summary(db, f, t) -> list[dict]:
 
 def _xtab(db, b, f, t, code: bool, measures: list[tuple[str, str]]):
     """The legacy cross-tab: a line per department and measure, a column per date and a Total column,
-    closed by a Total line of the paid amount (as printed)."""
+    closed by a Total line of the paid amount (as printed). The Total line's "entered" lists the columns of the
+    dates with entries: the legacy print has no column for the others."""
     _scope(b)
     days = _days(f, t, limit=31)
     grid: dict = {}
-    for r in _opwg_summary(db, f, t):
+    summary = _opwg_summary(db, f, t)
+    for r in summary:
         k = (r["DeptCode"], r["DeptName"]) if code else r["DeptName"]
         g = grid.setdefault(k, {m: [0.0] * len(days) for m, _ in measures})
         if r["EffDate"] in days:
@@ -106,7 +108,9 @@ def _xtab(db, b, f, t, code: bool, measures: list[tuple[str, str]]):
             out.append(line)
         paid = [a + c for a, c in zip(paid, grid[k]["paid"])]
     if out:
+        worked = {r["EffDate"] for r in summary}
         out.append({("code" if code else "dept"): "Total", "measure": "Paid Amt",
+                    "entered": ",".join(f"d{i}" for i, d in enumerate(days) if d in worked),
                     **{f"d{i}": round(v, 3) for i, v in enumerate(paid)}, "total": round(sum(paid), 3)})
     cols = ([_col("code", "Code", width=80)] if code else []) + [
         _col("dept", "DEPARTMENT", width=200), _col("measure", "", width=90),
