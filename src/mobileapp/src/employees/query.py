@@ -1,13 +1,13 @@
-# Inactive employees may still be marked for attendance -- as Voucher ('C')
-# only. Inactive = Resigned (39), Terminated (41) or Retired (42), whatever the
-# active flag says (most retired rows still have active = 1), or active = 0 in
-# any other status. Blacklisted (46) is deliberately not here. Expects alias
-# p = hrms_ed_personal_details.
-VOUCHER_ONLY_SQL = ("(p.status_id IN (39, 41, 42) "
-                    "OR (p.active = 0 AND COALESCE(p.status_id, 0) <> 46))")
+# The active flag decides, not the HR status: active = 0 may still be marked for
+# attendance, but as Voucher ('C') only. Blacklisted (46) is deliberately not
+# here. Expects alias p = hrms_ed_personal_details.
+VOUCHER_ONLY_SQL = "(p.active = 0 AND COALESCE(p.status_id, 0) <> 46)"
 
-# Who attendance accepts: JOINED, plus the voucher-only people above.
-ATTENDANCE_ELIGIBLE_SQL = f"((p.active = 1 AND p.status_id = 35) OR {VOUCHER_ONLY_SQL})"
+# Who attendance accepts: active and Joined (35) -- or Resigned (39), Terminated
+# (41), Retired (42) but still flagged active, who are marked like anyone else --
+# plus the voucher-only people above. Open, Draft, Blacklisted etc. are refused.
+ATTENDANCE_ELIGIBLE_SQL = ("((p.active = 1 AND p.status_id IN (35, 39, 41, 42)) "
+                           f"OR {VOUCHER_ONLY_SQL})")
 
 GET_EMPLOYEE_BY_CODE = f"""
     SELECT p.eb_id,
@@ -30,7 +30,7 @@ GET_EMPLOYEE_BY_CODE = f"""
     LEFT JOIN designation_mst d ON o.designation_id = d.designation_id
     WHERE o.emp_code = %s AND o.branch_id = %s AND {ATTENDANCE_ELIGIBLE_SQL}
     -- A code reused after someone left belongs to whoever is JOINED now.
-    ORDER BY voucher_only
+    ORDER BY voucher_only, (p.status_id = 35) DESC
     LIMIT 1
 """
 

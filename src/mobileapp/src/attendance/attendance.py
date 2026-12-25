@@ -135,7 +135,7 @@ def _voucher_only_conflict(att_type):
     """Error message when an inactive employee's entry is not a Voucher, else None."""
     if str(att_type or 'R').strip().upper() == 'C':
         return None
-    return ("Employee is inactive (resigned / retired / terminated) — only "
+    return ("Employee is inactive — only "
             "Voucher attendance is allowed, not Regular or Over Time")
 
 
@@ -505,7 +505,7 @@ def mark_attendance_manual():
         employee = cursor.fetchone()
 
         if not employee:
-            # Not JOINED, nor resigned/retired/terminated (voucher-only). Say why when the
+            # Not eligible (OPEN, DRAFT, BLACKLISTED, ...). Say why when the
             # code exists in another HR status, so the operator / Sync Center row is
             # actionable instead of "not found".
             from src.mobileapp.src.onboarding.query import GET_EMPLOYEE_STATUS_ANY

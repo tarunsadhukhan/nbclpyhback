@@ -34,8 +34,8 @@ def get_employees():
         # device's offline directory use this so they never offer someone /employee/<code>
         # will refuse. Without it (employee master) everyone active is listed.
         joined_only = request.args.get('joined') in ('1', 'true', 'yes')
-        # &include_inactive=1 adds the resigned/retired/terminated, flagged
-        # voucher_only. Opt-in, so app versions that do not know the flag never see them.
+        # &include_inactive=1 lists everyone attendance accepts, the inactive
+        # flagged voucher_only. Opt-in, so app versions that do not know the flag never see them.
         where = "WHERE p.active = 1"
         if joined_only:
             where = ("WHERE " + Q.ATTENDANCE_ELIGIBLE_SQL
@@ -147,7 +147,7 @@ def get_employee_by_code(emp_code):
             "department":             employee['department_name'] or '',
             "designation":            employee['designation_name'] or '',
             "branch_id":              employee['branch_id'],
-            # Resigned/retired/terminated: the app locks the entry to Voucher.
+            # Inactive (active = 0): the app locks the entry to Voucher.
             "voucher_only":           bool(employee['voucher_only']),
             "photo_html":             employee.get('photo_html'),
             "default_department_id":  default_department_id,
