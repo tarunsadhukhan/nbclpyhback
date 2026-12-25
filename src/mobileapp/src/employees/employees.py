@@ -34,15 +34,22 @@ def get_employees():
         # device's offline directory use this so they never offer someone /employee/<code>
         # will refuse. Without it (employee master) everyone active is listed.
         joined_only = request.args.get('joined') in ('1', 'true', 'yes')
+        # &include_inactive=1 adds the resigned/retired/terminated, flagged
+        # voucher_only. Opt-in, so app versions that do not know the flag never see them.
+        where = "WHERE p.active = 1"
+        if joined_only:
+            where = ("WHERE " + Q.ATTENDANCE_ELIGIBLE_SQL
+                     if request.args.get('include_inactive') == '1'
+                     else "WHERE p.active = 1 AND p.status_id = 35")
         db     = get_db()
         cursor = db.cursor(dictionary=True)
-        cursor.execute(Q.GET_ALL_EMPLOYEES.replace(
-            "WHERE p.active = 1", "WHERE p.active = 1 AND p.status_id = 35" if joined_only else "WHERE p.active = 1"))
+        cursor.execute(Q.GET_ALL_EMPLOYEES.replace("WHERE p.active = 1", where))
         rows = cursor.fetchall()
         cursor.close()
         db.close()
 
         for r in rows:
+            r['voucher_only'] = bool(r['voucher_only'])
             if r.get('photo_html'):
                 match = re.search(r'base64,([^"]+)', r['photo_html'])
                 if match:
@@ -100,7 +107,7 @@ def get_employee_by_code(emp_code):
         #print(f"[employees.get_employee_by_code] ROW: {_row_log}")
 
         if not employee:
-            # Exists but not JOINED (status 35)? Say so — the device may have just
+            # Exists but not eligible (OPEN, IN NOTICE, ...)? Say so — the device may have just
             # recognised this face, and "not found" sends the operator the wrong way.
             cursor.execute(OQ.GET_EMPLOYEE_STATUS_ANY, (emp_code, branch_id, branch_id))
             other = cursor.fetchone()
@@ -140,6 +147,8 @@ def get_employee_by_code(emp_code):
             "department":             employee['department_name'] or '',
             "designation":            employee['designation_name'] or '',
             "branch_id":              employee['branch_id'],
+            # Resigned/retired/terminated: the app locks the entry to Voucher.
+            "voucher_only":           bool(employee['voucher_only']),
             "photo_html":             employee.get('photo_html'),
             "default_department_id":  default_department_id,
             "default_designation_id": default_designation_id,

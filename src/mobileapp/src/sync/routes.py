@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 from flask import jsonify, request, send_from_directory
 
 from src.mobileapp.db import get_db
+from src.mobileapp.src.employees.query import ATTENDANCE_ELIGIBLE_SQL, VOUCHER_ONLY_SQL
 from src.mobileapp.src.sync import sync_bp
 
 # Bump this when the on-device .tflite weights change; the client re-pulls every
@@ -79,22 +80,28 @@ def _mobile_embedder():
     return _embedder
 
 
-def _embed_missing_faces(branch_id, limit=_EMBED_PER_PULL):
+# Whose faces a device gets. JOINED only, unless it asks for include_inactive=1:
+# an app that does not know about voucher-only employees would let a rejoined
+# worker's old record spoil the match with their current one.
+_JOINED_SQL = "(p.active = 1 AND p.status_id = 35)"
+
+
+def _embed_missing_faces(branch_id, limit=_EMBED_PER_PULL, who=_JOINED_SQL):
     """Give up to [limit] faces of this branch a current-model vector. Never raises."""
     import base64
     try:
         mobileface, embedder = _mobile_embedder()
         db = get_db()
         cursor = db.cursor(dictionary=True)
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT f.emp_face_id, f.photo_html FROM employee_face_mst f
             INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
-            WHERE f.active = 1 AND p.active = 1 AND p.status_id = 35
+            WHERE f.active = 1 AND {who}
               AND f.photo_html IS NOT NULL AND f.photo_html <> ''
               AND (f.mobile_model_ver IS NULL OR f.mobile_model_ver <> %s)
               AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
                           WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
-            ORDER BY f.emp_face_id DESC LIMIT %s
+            ORDER BY (p.status_id = 35) DESC, f.emp_face_id DESC LIMIT %s
         """, (MOBILE_MODEL_VER, branch_id, limit))
         rows = cursor.fetchall()
         done = 0
@@ -161,7 +168,7 @@ def _table_has(table, column):
         return False
 
 
-def _branch_face_totals(branch_id):
+def _branch_face_totals(branch_id, who=_JOINED_SQL):
     """How many faces this branch has enrolled, and how many are offline-ready.
 
     Returns {'enrolled': n, 'with_mobile': n}. The two numbers separate three
@@ -178,13 +185,13 @@ def _branch_face_totals(branch_id):
         # join multiplied every face by that count: branch 87 reported 2015
         # enrolled faces when it actually has 1554. That number is what the app
         # shows the operator, so a 30% overstatement is a wrong instruction.
-        cursor.execute("""
+        cursor.execute(f"""
             SELECT COUNT(*) AS enrolled,
                    SUM(CASE WHEN f.face_embedding_mobile IS NOT NULL
                              AND f.mobile_model_ver = %s THEN 1 ELSE 0 END) AS with_mobile
             FROM employee_face_mst f
             INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
-            WHERE f.active = 1 AND p.active = 1 AND p.status_id = 35
+            WHERE f.active = 1 AND {who}
               AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
                           WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
         """, (MOBILE_MODEL_VER, branch_id))
@@ -300,6 +307,9 @@ def sync_face_embeddings():
                 'message': 'Mobile embeddings not migrated on this database yet',
             })
 
+        include_inactive = request.args.get('include_inactive') == '1'
+        who = ATTENDANCE_ELIGIBLE_SQL if include_inactive else _JOINED_SQL
+
         since = request.args.get('since')
         offset = request.args.get('offset', default=0, type=int)
         limit = min(request.args.get('limit', default=200, type=int), 500)
@@ -307,23 +317,23 @@ def sync_face_embeddings():
         # Web-ERP enrolments arrive without a mobile vector; give the branch's
         # newest such rows one now so they are in this very pull.
         if offset == 0:
-            _embed_missing_faces(branch_id)
+            _embed_missing_faces(branch_id, who=who)
 
         # Branch totals, independent of `since`/paging. Without these the device
         # cannot tell "nothing new since last pull" from "nothing enrolled at
         # all" — and those need opposite actions from different people, so the
         # app was telling operators to download data that does not exist.
-        totals = _branch_face_totals(branch_id)
+        totals = _branch_face_totals(branch_id, who)
 
         # Same EXISTS rule as the totals above, and for a second reason here:
         # duplicate official-details rows made the SAME face_id occupy several
         # slots of a 200-row page, so a device paging through the gallery
         # downloaded repeats and fewer distinct people per request.
-        # p.status_id = 35 (JOINED): the same eligibility rule as /employee/<code>,
+        # who: the same eligibility rule as /employee/<code>,
         # otherwise the device recognises someone attendance then refuses.
         # Only vectors of the CURRENT model: a row the backfill could not re-embed
         # keeps its old vector + old version, and that must not reach a device.
-        where = ["f.active = 1", "p.active = 1", "p.status_id = 35",
+        where = ["f.active = 1", who,
                  "f.face_embedding_mobile IS NOT NULL", "f.mobile_model_ver = %s",
                  """EXISTS (SELECT 1 FROM hrms_ed_official_details o
                             WHERE o.eb_id = f.eb_id AND o.branch_id = %s)"""]
@@ -360,27 +370,39 @@ def sync_face_embeddings():
         # Face rows deactivated since `since`, so the device drops them.
         deleted = []
         if since:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT f.emp_face_id FROM employee_face_mst f
                 INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
-                WHERE (f.active = 0 OR p.active = 0)
+                WHERE (f.active = 0 OR (p.active = 0 AND NOT COALESCE({who}, 0)))
                   AND COALESCE(f.mobile_embed_updated, f.updated_date_time) > %s
                   AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
                               WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
             """, (since.replace('T', ' ')[:19], branch_id))
             deleted = [r['emp_face_id'] for r in cursor.fetchall()]
-        # Faces of employees who are not JOINED (any more): an HR status change does
+        inactive_eb_ids = []
+        # Faces of employees who are not eligible (any more): an HR status change does
         # not touch the face row's timestamp, so these cannot ride the delta above.
         # A handful of ids per branch — sent on the first page of every pull.
         if offset == 0:
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT f.emp_face_id FROM employee_face_mst f
                 INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
-                WHERE f.active = 1 AND p.active = 1 AND p.status_id <> 35
+                WHERE f.active = 1 AND p.active = 1 AND NOT {who}
                   AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
                               WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
             """, (branch_id,))
             deleted += [r['emp_face_id'] for r in cursor.fetchall() if r['emp_face_id'] not in deleted]
+            # Sent whole on every pull, for the same reason: leaving or rejoining
+            # does not touch the face row, so the device cannot learn it per row.
+            if include_inactive:
+                cursor.execute(f"""
+                    SELECT DISTINCT f.eb_id FROM employee_face_mst f
+                    INNER JOIN hrms_ed_personal_details p ON f.eb_id = p.eb_id
+                    WHERE f.active = 1 AND {VOUCHER_ONLY_SQL}
+                      AND EXISTS (SELECT 1 FROM hrms_ed_official_details o
+                                  WHERE o.eb_id = f.eb_id AND o.branch_id = %s)
+                """, (branch_id,))
+                inactive_eb_ids = [r['eb_id'] for r in cursor.fetchall()]
 
         has_more = len(rows) > limit
         rows = rows[:limit]
@@ -423,6 +445,8 @@ def sync_face_embeddings():
             'model_ver': MOBILE_MODEL_VER,
             'rows': out,
             'deleted': deleted,
+            # First page only; null on later pages means "no news", not "none".
+            'inactive_eb_ids': inactive_eb_ids if offset == 0 else None,
             'count': len(out),
             'has_more': has_more,
             'next_offset': offset + len(out),

@@ -1,4 +1,13 @@
-GET_EMPLOYEE_BY_CODE = """
+# Resigned (39), Terminated (41), Retired (42): HR has made them inactive, but
+# they may still be marked for attendance -- as Voucher ('C') only. Blacklisted
+# (46) and never-joined statuses are deliberately not here. Expects alias p =
+# hrms_ed_personal_details.
+VOUCHER_ONLY_SQL = "p.status_id IN (39, 41, 42)"
+
+# Who attendance accepts: JOINED, plus the voucher-only people above.
+ATTENDANCE_ELIGIBLE_SQL = f"((p.active = 1 AND p.status_id = 35) OR {VOUCHER_ONLY_SQL})"
+
+GET_EMPLOYEE_BY_CODE = f"""
     SELECT p.eb_id,
            o.emp_code,
            CONCAT(p.first_name, ' ', COALESCE(p.middle_name, ''), ' ', COALESCE(p.last_name, '')) AS name,
@@ -11,13 +20,15 @@ GET_EMPLOYEE_BY_CODE = """
               FROM employee_face_mst f
              WHERE f.eb_id = p.eb_id AND f.active = 1
              ORDER BY f.updated_date_time DESC, f.emp_face_id DESC
-             LIMIT 1)      AS photo_html
+             LIMIT 1)      AS photo_html,
+           {VOUCHER_ONLY_SQL} AS voucher_only
     FROM hrms_ed_official_details o
     INNER JOIN hrms_ed_personal_details p ON o.eb_id = p.eb_id
     LEFT JOIN sub_dept_mst    s ON o.sub_dept_id    = s.sub_dept_id
     LEFT JOIN designation_mst d ON o.designation_id = d.designation_id
-    WHERE o.emp_code = %s AND o.branch_id = %s AND p.active = 1
-    AND p.status_id=35
+    WHERE o.emp_code = %s AND o.branch_id = %s AND {ATTENDANCE_ELIGIBLE_SQL}
+    -- A code reused after someone left belongs to whoever is JOINED now.
+    ORDER BY voucher_only
     LIMIT 1
 """
 
@@ -74,7 +85,7 @@ GET_LAST_ENTRIES_BY_BRANCH = """
              da.worked_department_id, da.worked_designation_id
 """
 
-GET_ALL_EMPLOYEES = """
+GET_ALL_EMPLOYEES = f"""
     SELECT p.eb_id,
            o.emp_code,
            CONCAT(p.first_name, ' ', COALESCE(p.middle_name, ''), ' ', COALESCE(p.last_name, '')) AS name,
@@ -84,7 +95,8 @@ GET_ALL_EMPLOYEES = """
            s.sub_dept_desc AS department_name,
            d.desig         AS designation_name,
            COUNT(f.emp_face_id) AS face_count,
-           MAX(f.photo_html)    AS photo_html
+           MAX(f.photo_html)    AS photo_html,
+           MAX({VOUCHER_ONLY_SQL}) AS voucher_only
     FROM hrms_ed_official_details o
     INNER JOIN hrms_ed_personal_details p ON o.eb_id = p.eb_id
     LEFT JOIN sub_dept_mst    s ON o.sub_dept_id    = s.sub_dept_id

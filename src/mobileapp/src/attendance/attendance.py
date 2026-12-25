@@ -11,7 +11,7 @@ from datetime import datetime, date
 from flask import Blueprint, request, jsonify
 from src.mobileapp.db import get_db
 from src.mobileapp.src.utils import decode_image
-from src.mobileapp.src.employees.query import GET_ALL_EMPLOYEES_WITH_FACE, GET_EMPLOYEE_WITH_DETAILS
+from src.mobileapp.src.employees.query import GET_ALL_EMPLOYEES_WITH_FACE, GET_EMPLOYEE_WITH_DETAILS, VOUCHER_ONLY_SQL
 from src.mobileapp.src.attendance import query as Q
 from src.mobileapp.src.attendance import face_cache
 from src.mobileapp.src.schemas.attendance import (MarkAttendanceSchema, ManualAttendanceSchema,
@@ -109,6 +109,34 @@ def _match_face(stored_encs, employees, live_enc):
             break
 
     return employees[best_idx], best_dist
+
+
+def _match_attendance_face(stored_encs, employees, live_enc):
+    """_match_face over current employees first, then inactive ones.
+
+    Someone who left and rejoined under a new code has two eb_ids with the same
+    face; in one pass each would fail the other's MATCH_MARGIN. So inactive
+    faces only count when no current employee matched, and in that second pass
+    current employees still take part in the margin check."""
+    current = [i for i, e in enumerate(employees) if not e.get('voucher_only')]
+    emp, best_dist = None, 1.0
+    if current:
+        emp, best_dist = _match_face(stored_encs[current],
+                                     [employees[i] for i in current], live_enc)
+    if emp is not None or len(current) == len(employees):
+        return emp, best_dist
+    left, left_dist = _match_face(stored_encs, employees, live_enc)
+    if left is not None and left.get('voucher_only'):
+        return left, left_dist
+    return None, best_dist
+
+
+def _voucher_only_conflict(att_type):
+    """Error message when an inactive employee's entry is not a Voucher, else None."""
+    if str(att_type or 'R').strip().upper() == 'C':
+        return None
+    return ("Employee is inactive (resigned / retired / terminated) — only "
+            "Voucher attendance is allowed, not Regular or Over Time")
 
 
 def _leave_payable(cursor, eb_id, att_date):
@@ -244,7 +272,7 @@ def mark_attendance():
             return jsonify({"status": "error",
                             "message": "No employees registered for this branch!"}), 404
 
-        emp, best_dist = _match_face(stored_encs, employees, live_enc)
+        emp, best_dist = _match_attendance_face(stored_encs, employees, live_enc)
         if emp is None:
             return jsonify({"status": "not_recognized",
                             "message": "Face not recognized!"}), 401
@@ -280,7 +308,10 @@ def mark_attendance():
               f"date={att_date} dept={department_id} shift={shift_id} desig={designation_id} "
               f"hrs={shift_hours}/{working_hours}/{idle_hours} geo={geo_location}")
 
-        conflict = (_leave_conflict(cursor, eb_id, att_date, att_type)
+        # Leave rules are for current staff: unpaid leave demands OT, which an
+        # inactive employee may not have.
+        conflict = ((_voucher_only_conflict(att_type) if emp.get('voucher_only')
+                     else _leave_conflict(cursor, eb_id, att_date, att_type))
                     or _spell_hours_conflict(cursor, eb_id, att_date, shift_id,
                                              spell_cap or shift_hours,
                                              working_hours, idle_hours))
@@ -474,7 +505,7 @@ def mark_attendance_manual():
         employee = cursor.fetchone()
 
         if not employee:
-            # GET_EMPLOYEE_WITH_DETAILS is JOINED-only (status 35). Say why when the
+            # Not JOINED, nor resigned/retired/terminated (voucher-only). Say why when the
             # code exists in another HR status, so the operator / Sync Center row is
             # actionable instead of "not found".
             from src.mobileapp.src.onboarding.query import GET_EMPLOYEE_STATUS_ANY
@@ -512,13 +543,16 @@ def mark_attendance_manual():
             spell_cap = spell_row['working_hours'] if spell_row else None
 
         if data.get('offline_queued'):
-            att_type = _synced_att_type(cursor, eb_id, att_date, shift_id, att_type)
+            # The device may not have known this person is inactive.
+            att_type = ('C' if employee['voucher_only'] else
+                        _synced_att_type(cursor, eb_id, att_date, shift_id, att_type))
 
         print(f"[MANUAL-ATT] eb_id={eb_id} emp_code={emp_code} src={att_source} att_type={att_type} "
               f"date={att_date} dept={department_id} shift={shift_id} desig={designation_id} "
               f"hrs={shift_hours}/{working_hours}/{idle_hours} geo={geo_location}")
 
-        conflict = (_leave_conflict(cursor, eb_id, att_date, att_type)
+        conflict = ((_voucher_only_conflict(att_type) if employee['voucher_only']
+                     else _leave_conflict(cursor, eb_id, att_date, att_type))
                     or _spell_hours_conflict(cursor, eb_id, att_date, shift_id,
                                              spell_cap or shift_hours,
                                              working_hours, idle_hours))
@@ -645,7 +679,7 @@ def check_face():
             return jsonify({"status": "error",
                             "message": "No employees with face registered for this branch!"}), 404
 
-        emp, best_dist = _match_face(stored_encs, employees, live_enc)
+        emp, best_dist = _match_attendance_face(stored_encs, employees, live_enc)
         if emp is None:
             return jsonify({"status": "not_recognized",
                             "message": "Face not recognized!"}), 401
@@ -659,6 +693,7 @@ def check_face():
             "emp_code":    emp['emp_code'],
             "emp_name":    name,
             "photo_html":  photo_html_val,
+            "voucher_only": bool(emp.get('voucher_only')),
             "department":  emp['department_name'],
             "designation": emp['designation_name'],
             "confidence":  round((1 - best_dist) * 100, 1),
@@ -817,7 +852,8 @@ def attendance_report():
                    TIME(CASE WHEN da.attendance_source = 'F'
                               AND ABS(TIMESTAMPDIFF(SECOND, da.created_date_time, da.entry_time)) <= 300
                              THEN da.entry_time + INTERVAL 330 MINUTE
-                             ELSE da.entry_time END) AS attendance_time_ist
+                             ELSE da.entry_time END) AS attendance_time_ist,
+                   COALESCE({VOUCHER_ONLY_SQL}, 0) AS voucher_only
             FROM daily_attendance da
             LEFT JOIN hrms_ed_personal_details p ON da.eb_id = p.eb_id
             LEFT JOIN hrms_ed_official_details o ON da.eb_id = o.eb_id and o.active=1
@@ -840,7 +876,9 @@ def attendance_report():
               -- NOTE: o.active = 1 stays in the JOIN above on purpose. It picks
               -- the current official-details row among an employee's history;
               -- moving it here would change the join, not add a filter.
-              AND p.active = 1
+              -- Inactive employees' vouchers are shown; their older Regular / OT
+              -- rows stay hidden, as before.
+              AND (p.active = 1 OR ({VOUCHER_ONLY_SQL} AND da.attendance_type = 'C'))
               AND COALESCE(CAST(da.status_id AS UNSIGNED), 0) NOT IN (4, 6)
         """
         # Copy, don't alias: the leave UNION below re-uses date_params, and every
@@ -941,7 +979,8 @@ def attendance_report():
                    {occu_md}                      AS occu_code,
                    ''                     AS user_name,
                    3                      AS status_id,
-                   NULL                   AS attendance_time_ist
+                   NULL                   AS attendance_time_ist,
+                   0                      AS voucher_only
             FROM vw_leave_dates v
             JOIN hrms_ed_official_details o ON o.eb_id = v.eb_id AND o.active = 1
             JOIN hrms_ed_personal_details p ON p.eb_id = v.eb_id
@@ -1030,6 +1069,7 @@ def attendance_report():
                 'occu_code':        row['occu_code'] or '',
                 'user_name':        row['user_name'] or '',
                 'status_id':        int(row['status_id']) if row['status_id'] is not None else None,
+                'voucher_only':     bool(row['voucher_only']),
                 'attendance_time_ist': ('' if row.get('attendance_time_ist') in (None, '') else str(row['attendance_time_ist'])),
             })
 
@@ -1381,6 +1421,14 @@ def update_attendance(atten_id):
             return jsonify({'status': 'error',
                             'message': f'Attendance id {atten_id} not found'}), 404
         eb_id = row['eb_id']
+        # Inactive employee: a row may keep the type it already has (it can date
+        # from before they left) or become Voucher, never turn Regular / OT.
+        if (row['voucher_only'] and str(att_type).strip().upper()
+                != str(row['attendance_type']).strip().upper()):
+            conflict = _voucher_only_conflict(att_type)
+            if conflict:
+                cursor.close(); db.close()
+                return jsonify({'status': 'error', 'message': conflict}), 400
         # Shift can be changed from the edit dialog; falls back to the stored one.
         new_shift_id    = data.get('shift_id') or row['spell_id']
         new_shift_hours = data.get('shift_hours')

@@ -67,8 +67,12 @@ DEACTIVATE_MACHINE_ATTENDANCE = """
 # Get eb_id + date/spell context for an attendance (used by update endpoint
 # to insert machine rows and to re-check the spell-hours cap)
 GET_ATTENDANCE_EB_ID = """
-    SELECT eb_id, branch_id, attendance_date, spell_id, spell_hours
-    FROM daily_attendance WHERE daily_atten_id = %s
+    SELECT da.eb_id, da.branch_id, da.attendance_date, da.spell_id, da.spell_hours,
+           COALESCE(da.attendance_type, 'R') AS attendance_type,
+           COALESCE(p.status_id IN (39, 41, 42), 0) AS voucher_only
+    FROM daily_attendance da
+    LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
+    WHERE da.daily_atten_id = %s
 """
 
 GET_TODAY_REPORT = """
