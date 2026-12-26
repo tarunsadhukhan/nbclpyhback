@@ -9,6 +9,8 @@ from the legacy employee master PayOEMP by employee code, falling back to the Vo
 ponytail: hrms_employee_face (the newer photo table) is empty on nbjcl, so only employee_face_mst is
 read; add it as a second source when faces start landing there. user id 0 (the mobile app) shows as "".
 """
+import collections
+
 from sqlalchemy.sql import text
 
 from src.hrms.nbjclAttendanceReports import _col, _dmy, _layout, _num
@@ -98,13 +100,17 @@ def pending_details(db, b, f, t, extra):
 
 def registered_user_date(db, b, f, t, extra):
     """RegisteredEmployeeUserWiseDateWise_NJB: faces registered in the period per registering user, in
-    time order, with a count per user."""
+    time order, numbered per user (SL; the last one is the user's count)."""
+    seen: collections.Counter = collections.Counter()
     det = sorted(_faces(db, b, f, t), key=lambda r: (r["userid"], r["created"], r["ecode"]))
     for r in det:
         r["regd"] = r["created"].strftime("%d/%m/%Y %H:%M") if r["created"] else ""
-    cols = [_col("grp", "User", width=160), _col("regd", "Created Date", width=150),
-            _col("ecode", "Emp_Code", width=120), _col("ename", "Emp_Name", width=260), _num("count", "Count", 80)]
-    return cols, _layout(det, [lambda r: r["userid"] or "(mobile app)"], [], "grp", "regd", count_field="count")
+        seen[r["userid"]] += 1
+        r["sl"] = seen[r["userid"]]
+    cols = [_col("grp", "User", width=160), {**_num("sl", "SL", 70), "decimals": 0}, _col("regd", "Created Date", width=150),
+            _col("ecode", "Emp_Code", width=120), _col("ename", "Emp_Name", width=260)]
+    return cols, _layout(det, [lambda r: r["userid"] or "(mobile app)"], [], "grp", "regd", grand=False,
+                         footers=False)
 
 
 def worker_list_with_photo(db, b, f, t, extra):
