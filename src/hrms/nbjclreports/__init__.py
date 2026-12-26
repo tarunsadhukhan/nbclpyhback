@@ -34,7 +34,7 @@ from sqlalchemy.orm import Session
 
 from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
-from src.hrms.nbjclAttendanceReports import read_inputs, save_report_inputs
+from src.hrms.nbjclAttendanceReports import data_rows, read_inputs, save_report_inputs
 from src.hrms.nbjclreports import loans, outsider, pf, registration, salary, wages
 
 logger = logging.getLogger(__name__)
@@ -57,8 +57,9 @@ def _date(value: str | None, name: str) -> date:
         raise HTTPException(status_code=400, detail=f"{name} is required (YYYY-MM-DD)")
 
 
-def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label: str) -> None:
-    """Register GET {base}/setup and GET {base}/{group}/{report} for a report registry (NBJCL, Winsome...)."""
+def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label: str, hidden: bool = False) -> None:
+    """Register GET {base}/setup and GET {base}/{group}/{report} for a report registry (NBJCL, Winsome...).
+    `hidden`: rows also carry their values that are no column (see data_rows)."""
 
     @router.get(f"{base}/setup", name=f"{label}_reports_setup")
     def reports_setup(
@@ -116,9 +117,7 @@ def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label:
             logger.error(f"{label} report {group}/{report} failed: {e}", exc_info=True)
             raise HTTPException(status_code=500, detail=str(e))
         columns, rows = built[0], built[1]
-        fields = [c["field"] for c in columns]
-        data = [{"id": i, **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items() if k in fields}}
-                for i, r in enumerate(rows)]
+        data = data_rows(columns, rows, hidden)
         return {"title": spec["title"], "columns": columns, "data": data, "total": len(data),
                 "download": built[2] if len(built) > 2 else None,
                 "inputs": built[3] if len(built) > 3 else None}
@@ -159,4 +158,4 @@ def mount_reports(router: APIRouter, base: str, reports: dict[str, dict], label:
             raise HTTPException(status_code=500, detail=str(e))
 
 
-mount_reports(router, "/nbjcl/reports", REPORTS, "nbjcl")
+mount_reports(router, "/nbjcl/reports", REPORTS, "nbjcl", hidden=True)

@@ -15,14 +15,15 @@ Work_HR + GatePass_HR); Night_HR = 0.5 for a full night (C)
 spell; dept / occupation = worked department / designation; EGroup = category_mst.cata_desc.
 
 ponytail: the tenant keeps no Grade (MILL-WORKMEN / OUTSIDER / CONTRACTOR) on attendance, so every
-worker counts as MILL-WORKMEN and the OUTSIDER / CONTRACTOR columns stay 0; no unit (single mill),
-and designation_mst has no occupation code, so occupations show by name. Each report takes the one
+worker counts as MILL-WORKMEN and the OUTSIDER / CONTRACTOR columns stay 0; and no unit (single mill), so
+UNIT prints the constant below. Each report takes the one
 filter that matters most (shift, department or main shift); add the rest when someone needs them.
 """
 import collections
 import itertools
 import logging
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -37,6 +38,10 @@ router = APIRouter()
 
 PERMANENT_GROUPS = ("01", "02", "03", "04", "07", "08", "09", "10", "11", "12", "13", "14", "15")
 NIGHT_SPELLS = ("C", "C2")
+
+
+# Unit of every NBJCL department (ODPT.Unit) and attendance row (AttendanceReport.Wunit)
+UNIT = "01"
 
 
 # ─── Data ──────────────────────────────────────────────────────────────────
@@ -58,7 +63,7 @@ def _attendance(db: Session, branch_id: int, f: date, t: date, *, shift: str = "
                CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
                          NULLIF(TRIM(p.last_name), '')) AS ename,
                IFNULL(d.dept_code, '') AS dept_code, IFNULL(d.dept_desc, '') AS dept_name,
-               IFNULL(g.desig, '') AS desig,
+               IFNULL(g.desig, '') AS desig, IFNULL(g.occu_code, '') AS ocp_code,
                CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT' WHEN 'C' THEN 'VOUCHER'
                     ELSE IFNULL(da.attendance_type, '') END AS work_type,
                IFNULL(da.spell_hours, 0) AS shift_hr, IFNULL(da.idle_hours, 0) AS gp_hr,
@@ -160,6 +165,15 @@ def _layout(details: list[dict], levels: list, sums: list[str], lead: str, label
     return out
 
 
+def data_rows(columns: list[dict], rows: list[dict], hidden: bool = True) -> list[dict]:
+    """Rows as sent to the page. With `hidden`, also the plain values of a row that are no column of the
+    grid (group keys, dates, codes): the PDFs in the SmartEye layout group and print by them."""
+    fields = {c["field"] for c in columns}
+    plain = (str, int, float, Decimal, date)
+    return [{**{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()
+                if k in fields or (hidden and isinstance(v, plain))}, "id": i} for i, r in enumerate(rows)]
+
+
 def _presence(r: dict) -> float:
     """Legacy head count of one attendance row: 1, less the gate-pass share of the shift."""
     if r["gp_hr"] and r["shift_hr"] and r["gp_hr"] == r["shift_hr"]:
@@ -217,7 +231,7 @@ def work_type_details(db, b, f, t, extra):
     for r in rows:
         gone = 1.0 if (r["gp_hr"] and r["gp_hr"] == r["shift_hr"]) else 0.0
         det.append({"wdate": r["wdate"], "wshift": r["wshift"],
-                    "k_ds": f"DATE : {_dmy(r['wdate'])}   SHIFT : {r['wshift']}",
+                    "k_ds": f"UNIT : {UNIT}   DATE : {_dmy(r['wdate'])}   SHIFT : {r['wshift']}",
                     "k_dept": f"{r['dept_code']}-{r['dept_name']}", "k_desig": r["desig"],
                     "ecode": r["ecode"], "ename": r["ename"],
                     "time": r["entry_time"].strftime("%H:%M") if r["entry_time"] else "",
@@ -247,9 +261,11 @@ def _fortnight(db, b, f, t, extra, merge: bool, filters: dict | None = None):
     prev, n = None, 0
     for d in det:
         n = n + 1 if d["k_dept"] == prev else 1
-        d["slno"], prev = n, d["k_dept"]
+        d["slno"], d["unit"], prev = n, UNIT, d["k_dept"]
     sums = [f"d{i}" for i in range(len(days))] + ["total"]
-    cols = [_col("grp", "Department", width=190), _col("slno", "Sl No", width=70), _col("ecode", "ECode", width=90),
+    # the MERGE table numbers its lines; the plain register prints the unit instead, as legacy
+    second = _col("slno", "Sl No", width=70) if merge else _col("unit", "Unit", width=60)
+    cols = [_col("grp", "Department", width=190), second, _col("ecode", "ECode", width=90),
             _col("ename", "EName", width=200),
             _col("work_type", "WType", width=100), *_day_cols(days), _num("total", "Total")]
     return cols, _layout(det, [lambda d: d["k_dept"]], sums, "grp", "ecode")
@@ -267,21 +283,24 @@ def fortnight_wise_merge(db, b, f, t, extra, filters=None):
 
 
 def fortnight_shift_wise(db, b, f, t, extra):
-    """AttendanceRegisterFortNightShiftWise_NJB: total hours per worker by shift and department."""
+    """AttendanceRegisterFortNightShiftWise_NJB: total hours per worker by shift and department. The legacy
+    "Page No" column holds 1 on every line."""
     agg: dict = collections.OrderedDict()
     for r in _attendance(db, b, f, t, shift=extra):
         k = (r["wshift"], f"{r['dept_name']}-{r['dept_code']}", r["ecode"], r["ename"], r["work_type"])
         agg[k] = agg.get(k, 0.0) + r["shift_hr"] - r["gp_hr"]
     det = [{"k_shift": f"SHIFT : {k[0]}", "k_dept": k[1], "ecode": k[2], "ename": k[3], "work_type": k[4],
-            "total": round(v, 2)} for k, v in sorted(agg.items())]
+            "page_no": "1", "total": round(v, 2)} for k, v in sorted(agg.items())]
     cols = [_col("grp", "Shift", width=120), _col("ecode", "ECode", width=200), _col("ename", "EName", width=230),
-            _col("work_type", "WorkType", width=100), _num("total", "TotalHrs", 110)]
+            _col("work_type", "WorkType", width=100), _num("total", "TotalHrs", 110),
+            _col("page_no", "Page No", width=80)]
     return cols, _layout(det, [lambda d: d["k_shift"], lambda d: d["k_dept"]], ["total"], "grp", "ecode")
 
 
 def muster_roll(db, b, f, t, extra):
     """WorkerRollRegister_NJB (proc SP_WagesBook_NJB): duty hours per day of the fortnight per worker,
-    by shift / department and occupation, with work days, work / night / festival hours and basic rate."""
+    by shift / department and occupation, with work days, work / night / festival hours and basic rate.
+    LOST HR .. Advance are blank write-in columns: the legacy proc returns '' for them."""
     days = _days(f, t)
     cards = _card_numbers(db)
     esi = {r.eb_id: r.esi_no for r in db.execute(text(
@@ -299,7 +318,9 @@ def muster_roll(db, b, f, t, extra):
         if r["work_type"] != "DUTY":
             continue
         k = (r["wshift"], r["dept_code"], r["dept_name"], r["desig"], r["ecode"])
-        g = grid.setdefault(k, {"k_sd": f"SHIFT : {r['wshift']}   DEPT : {r['dept_code']} - {r['dept_name']}",
+        g = grid.setdefault(k, {"ocp_code": r["ocp_code"], "ocp_name": r["desig"], "wshift": r["wshift"],
+                                "dept_code": r["dept_code"], "dept_name": r["dept_name"],
+                                "k_sd": f"SHIFT : {r['wshift']}   DEPT : {r['dept_code']} - {r['dept_name']}",
                                 "k_ocp": f"OCCP : {r['desig']}", "card": cards.get(r["ecode"], ""),
                                 "ename": r["ename"], "ecode": r["ecode"], "esi": esi.get(r["eb_id"], "") or "",
                                 "cat": "P" if r["egroup"][:2] in ("02", "03") else "T",
@@ -318,22 +339,25 @@ def muster_roll(db, b, f, t, extra):
     cols = [_col("grp", "Shift / Dept", width=260), _col("card", "RCNo", width=200), _col("ename", "EName", width=200),
             _col("ecode", "ECode", width=90), _col("esi", "ESINo", width=110), _col("cat", "CAT", width=60),
             _num("rate", "Basic Rate", 100), *_day_cols(days), _num("work_day", "Work Day"),
-            _num("work_hr", "Work HR"), _num("ns_hr", "NS HR"), _num("fest_hr", "Fest HR")]
+            _num("work_hr", "Work HR"), _num("ns_hr", "NS HR"), _num("fest_hr", "Fest HR"),
+            _col("lost_hr", "LOST HR", width=80), _col("rate_code", "RATE CODE", width=90), _col("qty", "QTY", width=70),
+            _col("quality", "QUALITY", width=90), _col("advance", "Advance", width=90)]
     return cols, _layout(det, [lambda d: d["k_sd"], lambda d: d["k_ocp"]], [], "grp", "card", grand=False,
                          footers=False)
 
 
 def _hour_lines(rows: list[dict]) -> list[dict]:
-    return [{"k_date": _dmy(r["wdate"]), "wdate": r["wdate"], "ecode": r["ecode"], "ename": r["ename"],
+    return [{"unit": UNIT, "k_date": _dmy(r["wdate"]), "wdate": r["wdate"], "ecode": r["ecode"], "ename": r["ename"],
              "dept": f"{r['dept_code']} {r['dept_name']}".strip(), "desig": r["desig"], "wshift": r["wshift"],
+             "dept_code": r["dept_code"], "ocp_code": r["ocp_code"],
              "shift_hr": r["shift_hr"], "gp_hr": r["gp_hr"], "work_hr": r["work_hr"]} for r in rows]
 
 
 def manual_register(db, b, f, t, extra):
     """AttendanceRegisterManual_NJB: manually entered attendance, per date."""
     det = _hour_lines([r for r in _attendance(db, b, f, t, shift=extra) if r["source"] == "M"])
-    cols = [_col("grp", "Date", width=110), _col("ecode", "ECode", width=90), _col("ename", "EName", width=220),
-            _col("dept", "Dept", width=190), _col("desig", "Occupation", width=200), _col("wshift", "Shift", width=70),
+    cols = [_col("grp", "Date", width=110), _col("unit", "UNIT", width=60), _col("ecode", "ECode", width=90),
+            _col("ename", "EName", width=220), _col("dept", "Dept", width=190), _col("desig", "Occupation", width=200), _col("wshift", "Shift", width=70),
             _num("shift_hr", "Sft_HR"), _num("gp_hr", "GP_HR"), _num("work_hr", "Work_HR")]
     return cols, _layout(det, [lambda d: d["k_date"]], ["shift_hr", "gp_hr", "work_hr"], "grp", "ecode")
 
@@ -344,7 +368,7 @@ def gate_pass_register(db, b, f, t, extra):
     det.sort(key=lambda d: (d["wdate"], d["ecode"]))
     for d in det:
         d["grp"] = d["k_date"]
-    cols = [_col("grp", "Date", width=110), _col("wshift", "Shift", width=70), _col("ecode", "ECode", width=90),
+    cols = [_col("grp", "Date", width=110), _col("unit", "Unit", width=60), _col("wshift", "Shift", width=70), _col("ecode", "ECode", width=90),
             _col("ename", "EName", width=220), _col("dept", "Dept", width=190), _col("desig", "Occupation", width=200),
             _num("shift_hr", "Shift_HR"), _num("gp_hr", "GP_HR"), _num("work_hr", "Work_HR")]
     return cols, _layout(det, [], ["shift_hr", "gp_hr", "work_hr"], "grp", "ecode")
@@ -353,14 +377,17 @@ def gate_pass_register(db, b, f, t, extra):
 def department_summary(db, b, f, t, extra):
     """DepartmentwiseSummary_NJB: hands per department for each date and shift (gate pass deducted)."""
     agg: dict = collections.OrderedDict()
+    spell_hr: dict = collections.defaultdict(float)  # hours of the shift, for the legacy "hands X hours / 8.00" line
     for r in _attendance(db, b, f, t, shift=extra):
         if r["work_hr"] <= 0:
             continue
         k = (r["wdate"], r["wshift"], f"{r['dept_code']}-{r['dept_name']}")
         line = agg.setdefault(k, collections.defaultdict(float))
+        spell_hr[k[:2]] = max(spell_hr[k[:2]], r["shift_hr"])
         for c, v in _work_type_buckets(r, _presence(r), retire=True).items():
             line[c] += v
-    det = [{"k_ds": f"DATE : {_dmy(k[0])}   SHIFT : {k[1]}", "dept": k[2], **{c: round(v, 3) for c, v in v_.items()}}
+    det = [{"k_ds": f"UNIT : {UNIT}   DATE : {_dmy(k[0])}   SHIFT : {k[1]}", "dept": k[2], "wdate": k[0], "wshift": k[1],
+            "spell_hr": spell_hr[k[:2]], **{c: round(v, 3) for c, v in v_.items()}}
            for k, v_ in sorted(agg.items())]
     sums = ["duty", "ot", "voucher", "other", "outsider", "retire", "others", "total"]
     cols = [_col("grp", "Date / Shift", width=230), _col("dept", "Code - Department Name", width=240),
@@ -376,14 +403,14 @@ def occupation_summary(db, b, f, t, extra):
     for r in _attendance(db, b, t, t, shift=extra):
         if r["work_hr"] <= 0:
             continue
-        k = (f"{r['dept_code']} {r['dept_name']}", r["desig"])
+        k = (f"{r['dept_code']} {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
         for c, v in _work_type_buckets(r, r["work_hr"] / 8.0).items():
             line[c] += v
-    det = [{"k_dept": k[0], "desig": k[1], **{c: round(v, 3) for c, v in v_.items()}} for k, v_ in sorted(agg.items())]
+    det = [{"k_dept": k[0], "desig": k[1], "ocp_code": k[2], **{c: round(v, 3) for c, v in v_.items()}} for k, v_ in sorted(agg.items())]
     sums = ["duty", "ot", "voucher", "outsider", "contractor", "others", "total"]
-    cols = [_col("grp", "Department", width=220), _col("desig", "Occupation Name", width=240), _num("duty", "Duty"),
-            _num("ot", "OT"), _num("voucher", "Voucher"), _num("outsider", "Out Sider"),
+    cols = [_col("grp", "Department", width=220), _col("ocp_code", "CODE", width=80),
+            _col("desig", "Occupation Name", width=240), _num("duty", "Duty"), _num("ot", "OT"), _num("voucher", "Voucher"), _num("outsider", "Out Sider"),
             _num("contractor", "Contractor"), _num("others", "Others"), _num("total", "Total")]
     return cols, _layout(det, [lambda d: d["k_dept"]], sums, "grp", "desig")
 
@@ -504,7 +531,7 @@ def time_report(db, b, f, t, extra):
             "ecode": r["ecode"], "ename": r["ename"], "dept": r["dept_name"], "work_type": r["work_type"],
             "work_hr": r["work_hr"], "time": r["entry_time"].strftime("%H:%M:%S") if r["entry_time"] else ""}
            for i, r in enumerate(rows, start=1)]
-    cols = [_col("grp", "User / Device", width=240), _col("ecode", "ECode", width=160), _num("slno", "SL No.", 80),
+    cols = [_col("grp", "User / Device", width=240), {**_num("slno", "SL No.", 80), "decimals": 0}, _col("ecode", "ECode", width=160),
             _col("ename", "EName", width=220), _col("dept", "DeptName", width=190),
             _col("work_type", "Work type", width=100), _num("work_hr", "Work HR"), _col("time", "WTime", width=100)]
     return cols, _layout(det, [lambda d: d["k_user"]], ["work_hr"], "grp", "ecode")
@@ -517,16 +544,16 @@ def dept_ocp_hands(db, b, f, t, extra):
     for r in _attendance(db, b, f, t, dept=extra):
         if r["work_hr"] <= 0:
             continue
-        k = (f"{r['dept_code']} - {r['dept_name']}", r["desig"])
+        k = (f"{r['dept_code']} - {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
         hands = (r["work_hr"] + r["night_hr"]) / 8.0
         if r["main_shift"] in ("A", "B", "C"):
             line[r["main_shift"].lower()] += hands
         line["total"] += hands
-    det = [{"k_dept": k[0], "desig": k[1], "a": round(v["a"], 3), "b": round(v["b"], 3), "c": round(v["c"], 3),
+    det = [{"k_dept": k[0], "desig": k[1], "ocp_code": k[2], "a": round(v["a"], 3), "b": round(v["b"], 3), "c": round(v["c"], 3),
             "total": round(v["total"], 3)} for k, v in sorted(agg.items())]
-    cols = [_col("grp", "Department", width=230), _col("desig", "Ocp. Name", width=240), _num("a", "A"),
-            _num("b", "B"), _num("c", "C"), _num("total", "Total", 100)]
+    cols = [_col("grp", "Department", width=230), _col("ocp_code", "Ocp. CD.", width=80),
+            _col("desig", "Ocp. Name", width=240), _num("a", "A"), _num("b", "B"), _num("c", "C"), _num("total", "Total", 100)]
     return cols, _layout(det, [lambda d: d["k_dept"]], ["a", "b", "c", "total"], "grp", "desig")
 
 
@@ -876,9 +903,7 @@ def attendance_register_report(
         logger.error(f"NBJCL attendance report {report} failed: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=str(e))
     columns, rows = built[0], built[1]
-    fields = [c["field"] for c in columns]
-    data = [{"id": i, **{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items() if k in fields}}
-            for i, r in enumerate(rows)]
+    data = data_rows(columns, rows)
     return {"title": spec["title"], "columns": columns, "data": data, "total": len(data),
             "download": built[2] if len(built) > 2 else None, "inputs": built[3] if len(built) > 3 else None}
 

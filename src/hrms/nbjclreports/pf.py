@@ -75,14 +75,16 @@ def pf_transaction_details(db, b, f, t, extra):
                                   "ename": r["EName"], **dict.fromkeys(TRAN_NUMS, 0.0)})
         for c in TRAN_NUMS:
             line[c] += _f(r[c])
-    det, heads = [], {}
+    det, heads, firsts = [], {}, {}
     for k in sorted(agg, key=lambda k: (_sort_pf(k[0]), k[3], k[4], k[1])):
         pf, ecode = k[0], k[1]
         e = emp.get(ecode, {})
         # the Crystal group (PF No.) header: the first employee of the PF number
         heads.setdefault(pf, f"EMPLOYEE - {ecode} {e.get('EName') or agg[k]['ename'] or ''}   PF NO - {pf}   "
                              f"CAT - {e.get('EGroup') or ''}   JOINING DATE - {_dmy(e.get('DoJ'))}")
-        det.append({"k_pf": heads[pf], **agg[k]})
+        first = firsts.setdefault(pf, {"PFNo": pf, "ECode": ecode, "EName": e.get("EName") or agg[k]["ename"] or "",
+                                       "EGroup": e.get("EGroup") or "", "DoJ": _dmy(e.get("DoJ"))})
+        det.append({"k_pf": heads[pf], **first, **agg[k]})
     cols = [_col("grp", "Employee / Month", width=150),
             *[_num(c, h, 95) for c, h in zip(TRAN_NUMS, (
                 "Op PF Emp", "Op VPF Emp", "Op PF Comp", "PF Emp", "VPF Emp", "PF Comp", "NR PF Emp", "NR VPF Emp",
@@ -170,6 +172,7 @@ def pf_card(db, b, f, t, extra):
     det.sort(key=lambda x: (_sort_pf(x["PFNo"]), x["P"], x["ECode"], x["WYear"], x["WMonth"]))
     for x in det:
         x["k_pf"] = f"P.F. No. {x['PFNo']}   Name : {x['EName'] or ''}   SRL NO: {slno[x['PFNo']]}"
+        x["SlNo"] = slno[x["PFNo"]]
         x["grp"] = x["MName"] if x["TType"] == "TRANSACTION" else x["TType"]
     cols = [_col("grp", "P.F. No. / Month", width=150), _num("PF_Emp", "Employees Subscript", 110),
             _num("NR_Emp", "Non-Refun Withdrawl", 110), _num("PF_Comp", "Employer Contribut", 110),
@@ -241,7 +244,8 @@ def pf_slip(db, b, f, t, extra):
     out = []
     for slno, (pf, lines) in enumerate(groups.items(), start=1):
         out.append({"grp": f"P.F. Account No. {pf}   Name : {lines[0]['EName'] or ''}   SRL NO: {slno}"})
-        out += [{"lbl": SLIP_LABELS[x["P"]], "own": x["own"], "comp": x["comp"], "vol": x["vol"], "total": x["total"]}
+        who = {"PFNo": pf, "EName": lines[0]["EName"] or "", "SlNo": slno, "IntRate": max(x["rate"] for x in lines)}
+        out += [{**who, "lbl": SLIP_LABELS[x["P"]], "own": x["own"], "comp": x["comp"], "vol": x["vol"], "total": x["total"]}
                 for x in lines]
         # group footer: interest rate and the last line's (closing) total balance
         out.append({"lbl": "Total", "rate": max(x["rate"] for x in lines), "total": lines[-1]["total"]})

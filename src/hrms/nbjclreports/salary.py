@@ -246,6 +246,8 @@ def lwf_form_d(db, b, f, t, extra):
     """, **_params(b, f, t))
     emp = sum(d["lwf"] or 0 for d in det)
     n = len(det)
+    for d in det:  # for the letter: the total tendered in words
+        d["words"] = amount_in_words(emp + n * LWF_EMPLOYER_RATE)
     cols = [_col("DeptCode", "Dept", width=90), _col("ECode", "ECode", width=90), _col("EName", "Name", width=240),
             _num("lwf", "Amount", 110)]
     foot = [{"DeptCode": "Total", "EName": f"Employees' contribution ({n} employees)", "lwf": emp},

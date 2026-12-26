@@ -84,52 +84,76 @@ def _opwg_summary(db, f, t) -> list[dict]:
     """, f=f, t=t)
 
 
-def _xtab(db, b, f, t, code: bool, measures: list[tuple[str, str]]):
-    """The legacy cross-tab: a line per department and measure, a column per date and a Total column,
-    closed by a Total line of the paid amount (as printed). The Total line's "entered" lists the columns of the
-    dates with entries: the legacy print has no column for the others."""
+def _xtab(db, b, f, t, measures: list[tuple[str, str]]):
+    """The legacy cross-tab: a line per department and measure, a column per date that has entries and a Total
+    column, closed by a Total line per measure. The first Total line's "entered" lists the date columns (d0 = the
+    From date) for the PDF."""
     _scope(b)
     days = _days(f, t, limit=31)
     grid: dict = {}
     summary = _opwg_summary(db, f, t)
     for r in summary:
-        k = (r["DeptCode"], r["DeptName"]) if code else r["DeptName"]
-        g = grid.setdefault(k, {m: [0.0] * len(days) for m, _ in measures})
+        g = grid.setdefault(r["DeptName"], {m: [0.0] * len(days) for m, _ in measures})
         if r["EffDate"] in days:
             for m, _ in measures:
                 g[m][days.index(r["EffDate"])] += _f(r[m])
-    out, paid = [], [0.0] * len(days)
-    for k in sorted(grid):
+    lines = [(k, grid[k]) for k in sorted(grid)]
+    if lines:
+        lines.append(("Total", {m: [sum(v) for v in zip(*(g[m] for g in grid.values()))] for m, _ in measures}))
+    out = []
+    for k, g in lines:
         for j, (m, label) in enumerate(measures):
-            line = {"measure": label, **{f"d{i}": round(v, 3) for i, v in enumerate(grid[k][m])},
-                    "total": round(sum(grid[k][m]), 3)}
+            line = {"measure": label, **{f"d{i}": round(v, 3) for i, v in enumerate(g[m])},
+                    "total": round(sum(g[m]), 3)}
             if j == 0:
-                line.update({"code": k[0], "dept": k[1]} if code else {"dept": k})
+                line["dept"] = k
             out.append(line)
-        paid = [a + c for a, c in zip(paid, grid[k]["paid"])]
+    worked = {r["EffDate"] for r in summary}
+    entered = [i for i, d in enumerate(days) if d in worked]
     if out:
-        worked = {r["EffDate"] for r in summary}
-        out.append({("code" if code else "dept"): "Total", "measure": "Paid Amt",
-                    "entered": ",".join(f"d{i}" for i, d in enumerate(days) if d in worked),
-                    **{f"d{i}": round(v, 3) for i, v in enumerate(paid)}, "total": round(sum(paid), 3)})
-    cols = ([_col("code", "Code", width=80)] if code else []) + [
+        out[-len(measures)]["entered"] = ",".join(f"d{i}" for i in entered)
+    cols = [
         _col("dept", "DEPARTMENT", width=200), _col("measure", "", width=90),
-        *[_num(f"d{i}", d.strftime("%d/%m"), 75) for i, d in enumerate(days)], _num("total", "Total", 100)]
+        *[_num(f"d{i}", days[i].strftime("%d/%m/%y"), 85) for i in entered], _num("total", "Total", 100)]
     return cols, out
 
 
 def payment_summary(db, b, f, t, extra):
     """OutSiderPaymentSummary_NJB (cross-tab): per department name paid amount, hands and work hours
     for each date of the period."""
-    return _xtab(db, b, f, t, False, [("paid", "Paid Amt"), ("hands", "Hands"), ("work_hr", "Work HR")])
+    return _xtab(db, b, f, t, [("paid", "Paid Amt"), ("hands", "Hands"), ("work_hr", "Work HR")])
 
 
 def payment_summary_dept(db, b, f, t, extra):
-    """OutSiderPaymentSummary2_NJB (cross-tab): per department code paid amount and hands for each date."""
-    return _xtab(db, b, f, t, True, [("paid", "Paid Amt"), ("hands", "Hands")])
+    """OutSiderPaymentSummary2_NJB (cross-tab): a line per department code with paid amount and hands side by
+    side under each date that has entries and under Total, closed by a Total line of both."""
+    _scope(b)
+    summary = _opwg_summary(db, f, t)
+    entered = {r["EffDate"] for r in summary}
+    days = [d for d in _days(f, t, limit=31) if d in entered]
+    grid: dict = {}
+    total: dict = collections.defaultdict(float)
+    for r in summary:
+        if r["EffDate"] not in days:
+            continue
+        i = days.index(r["EffDate"])
+        line = grid.setdefault((r["DeptCode"], r["DeptName"]), collections.defaultdict(float))
+        for acc in (line, total):
+            for m, v in (("paid", _f(r["paid"])), ("hands", _f(r["hands"]))):
+                acc[f"{m}{i}"] += v
+                acc[f"{m}_total"] += v
 
+    def figures(acc) -> dict:
+        keys = [*range(len(days)), "_total"]
+        return {f"{m}{k}": round(acc[f"{m}{k}"], 3) for k in keys for m in ("paid", "hands")}
 
-_SUMM = ["heads", "hands", "work_hr", "paid"]
+    out = [{"code": k[0], "dept": k[1], **figures(grid[k])} for k in sorted(grid)]
+    if out:
+        out.append({"code": "Total", **figures(total)})
+    cols = [_col("code", "Code", width=80), _col("dept", "DEPARTMENT", width=200)]
+    for k, head in [*enumerate(d.strftime("%d/%m/%y") for d in days), ("_total", "Total")]:
+        cols += [{**_num(f"paid{k}", "Paid Amt", 95), "group": head}, {**_num(f"hands{k}", "Hands", 75), "group": head}]
+    return cols, out
 
 
 def payment_details(db, b, f, t, extra):
@@ -151,24 +175,6 @@ def payment_details(db, b, f, t, extra):
             _col("desig", "Designation", width=200), _num("work_hr", "Work HR"), _num("paid", "Paid Amt", 110),
             _col("sign", "Dept. Incharge", width=130)]
     return cols, _layout(det, [lambda d: _dmy(d["wdate"]), lambda d: d["k_dept"]], ["work_hr", "paid"], "grp", "ecode")
-
-
-def payment_summary_dept_wise(db, b, f, t, extra):
-    """Outsider Payment Summary [ Dept. Wise] — PayOPWG_DeptWiseSumm_NJB.
-    ponytail: legacy .rpt not available (it fails to load); derived from PayOPWG_NJB: the day's
-    provisional wages per shift and department as heads, hands, work hours and paid amount."""
-    comp, loc = _scope(b)
-    rows = _rows(db, """
-        SELECT LEFT(WShift, 1) wshift, DeptCode, DeptName, COUNT(DISTINCT ECode) heads,
-               SUM(Work_HR) / 8 hands, SUM(Work_HR) work_hr, SUM(PaidAmt) paid
-        FROM PayOPWG WHERE CompCode = :c AND Location = :l AND EffDate = :t
-        GROUP BY LEFT(WShift, 1), DeptCode, DeptName ORDER BY 1, DeptCode
-    """, c=comp, l=loc, t=t)
-    det = [{"k_shift": f"SHIFT : {r['wshift']}", "dept": f"{r['DeptName']} [ {r['DeptCode']} ]",
-            **{k: _f(r[k]) for k in _SUMM}} for r in rows]
-    cols = [_col("grp", "Shift", width=110), _col("dept", "Department", width=240), _num("heads", "Heads"),
-            _num("hands", "Hands"), _num("work_hr", "Work HR"), _num("paid", "Paid Amt", 110)]
-    return cols, _layout(det, [lambda d: d["k_shift"]], _SUMM, "grp", "dept")
 
 
 # ─── NEW ───────────────────────────────────────────────────────────────────
@@ -400,8 +406,9 @@ REPORTS: dict[str, dict[str, dict]] = {
                                                "extra": None, "build": payment_summary_dept},
         "outsiderPaymentDetails": {"title": "Outsider Payment Details", "dates": "range",
                                    "extra": {"label": "Department", "options": _opwg_depts}, "build": payment_details},
-        "outsiderPaymentSummaryDeptWise": {"title": "Outsider Payment Summary [ Dept. Wise]", "dates": "single",
-                                           "span": "day", "extra": None, "build": payment_summary_dept_wise},
+        "outsiderPaymentSummaryDeptWise": {"title": "Outsider Payment Summary [ Dept. Wise]", "dates": "range", "max_days": 30,
+                                           # its legacy .rpt does not load: same format as DeptCode Wise
+                                           "extra": None, "build": payment_summary_dept},
     },
     "new": {
         "nonWorkingWorkerList": {"title": "Non-Working Worker List", "dates": "single", "extra": None, "build": non_working},
