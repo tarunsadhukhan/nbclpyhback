@@ -112,35 +112,11 @@ def test_long_remarks_keep_the_note():
     assert len(out) == ap.REMARKS_LEN and out.endswith("[Attendance Process: DUTY to OT - Holiday]")
 
 
-def test_nbjcl_second_shift_becomes_voucher_and_can_be_undone():
-    g, c = _row("G1"), _row("C", id=2, working=7.5, remarks="late")
-    for s in ("C", "G1"):
-        ap.apply_rules_nbjcl(_days(g, c), DAY, s, ap.Masters())
-    assert (g.type, c.type, c.working, c.idle) == ("R", "C", 7.5, 0)
-    assert ap._remarks(c) == "late [Attendance Process: DUTY to VOUCHER - Already on duty in G1]"
-    alone = _row("C", type="C", remarks=ap._remarks(c))  # the G1 row was removed since
-    ap.apply_rules_nbjcl(_days(alone), DAY, "C", ap.Masters())
-    assert (alone.type, ap._remarks(alone)) == ("R", "late")
-
-
-def test_nbjcl_leaves_other_rows_alone():
-    a, b = _row("A"), _row("B", id=2)  # A + B on one day stays DUTY, as in legacy
-    entered = _row("C", id=3, ecode="E2", type="C", remarks="cash")
-    for s in ("A", "B", "C"):
-        ap.apply_rules_nbjcl(_days(a, b, entered), DAY, s, _masters(holidays={DAY}))
-    assert (a.type, b.type, entered.type, ap._remarks(entered)) == ("R", "R", "C", "cash")
-    old = date(2023, 11, 30)
-    c = _row("C", d=old, id=2)
-    ap.apply_rules_nbjcl(_days(_row("G1", d=old), c), old, "C", ap.Masters())
-    assert c.type == "R"
-
-
-@pytest.mark.parametrize("rules, new", [(ap.apply_rules, "O"), (ap.apply_rules_nbjcl, "C")])
-def test_bulk_keeps_the_note_of_a_row_changed_by_an_earlier_shift(rules, new):
+def test_bulk_keeps_the_note_of_a_row_changed_by_an_earlier_shift():
     a, c = _row("A1"), _row("C", id=2, remarks="late")
     for s in ("A1", "C"):  # A1 already changes the C row; the run of C must not lose the note
-        rules(_days(a, c), DAY, s, _masters())
-    assert c.type == new
+        ap.apply_rules(_days(a, c), DAY, s, _masters())
+    assert c.type == "O"
     assert ap._remarks(c).startswith("late [Attendance Process: DUTY to ") and ap._remarks(c).count("DUTY to") == 1
 
 
@@ -174,6 +150,130 @@ def test_live_process_updates_daily_attendance_and_repeats():
             AND attendance_date = :d AND remarks LIKE '%[Attendance Process:%'"""), {"d": DAY}).scalar()
         assert noted <= first["rows"] and (noted > 0) == (first["changed"] > 0)
         assert ap.atten_process_bulk(db, 110, DAY, DAY, 1)["changed"] == 0
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
+    """NBJCL's bulk run fills ATTEN as the legacy procedure; rolled back."""
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.sql import text
+
+    from src.config.db import get_tenant_engine
+    d = date(2026, 12, 23)
+    try:
+        db = sessionmaker(bind=get_tenant_engine("nbjcl"))()
+        db.execute(text("SELECT 1 FROM ATTEN LIMIT 1"))
+    except Exception as e:  # no DB access here
+        pytest.skip(f"nbjcl DB not reachable: {e}")
+    try:
+        # a second duty of the day (raw row, DUTY) must land in ATTEN as VOUCHER with its night hours kept
+        src = db.execute(text("""SELECT da.daily_atten_id FROM daily_attendance da JOIN spell_mst s USING (spell_id)
+            WHERE da.branch_id = 87 AND da.attendance_date = :d AND da.is_active = 1 AND da.status_id = '3'
+              AND da.attendance_type = 'R' AND s.spell_code = 'A' AND da.idle_hours = 0 LIMIT 1"""), {"d": d}).scalar()
+        if not src:
+            pytest.skip("no web attendance on the test day")
+        for code in ("G1", "C"):
+            db.execute(text("""INSERT INTO daily_attendance (attendance_date, attendance_type, branch_id, eb_id,
+                    created_date_time, idle_hours, is_active, spell_hours, status_id, worked_department_id,
+                    worked_designation_id, working_hours, spell_id)
+                SELECT attendance_date, 'R', branch_id, eb_id, NOW(), 0, 1, 8, '3', worked_department_id,
+                       worked_designation_id, 8, (SELECT MIN(spell_id) FROM spell_mst WHERE spell_code = :s)
+                FROM daily_attendance WHERE daily_atten_id = :i"""), {"i": src, "s": code})
+        daily = text("SELECT * FROM daily_attendance WHERE branch_id = 87 AND attendance_date = :d ORDER BY daily_atten_id")
+        entered = db.execute(daily, {"d": d}).fetchall()
+        first = ap.atten_process_bulk(db, 87, d, d, 1)
+        assert db.execute(daily, {"d": d}).fetchall() == entered  # daily_attendance is only read
+        rows = text("""SELECT emp_code, WShift, work_type, Shift_HR, Work_HR, Night_HR, HeadCount, mch1_code, mch2_code
+                       FROM ATTEN WHERE WDate = :d ORDER BY emp_code, WShift""")
+        atten = db.execute(rows, {"d": d}).fetchall()
+        assert first["atten"]["inserted"] == len(atten) == first["rows"] > 0
+        ecode = db.execute(text("""SELECT o.emp_code FROM daily_attendance da JOIN hrms_ed_official_details o
+            ON o.eb_id = da.eb_id AND o.active = 1 WHERE da.daily_atten_id = :i"""), {"i": src}).scalar()
+        mine = {r.WShift: r for r in atten if r.emp_code == ecode}
+        assert (mine["G1"].work_type, mine["C"].work_type) == ("DUTY", "VOUCHER")
+        # Work_HR = working - idle hours, but a full C shift is 7.5 outside depts 16 / 17; night hours follow it
+        c_rows = db.execute(text("""SELECT a.dept_code, a.Work_HR, a.Night_HR, a.HeadCount,
+                da.working_hours - IFNULL(da.idle_hours, 0) AS net, da.attendance_type AS entered
+            FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
+            WHERE a.WDate = :d AND a.WShift = 'C'"""), {"d": d}).fetchall()
+        assert c_rows
+        for r in c_rows:
+            special, net = r.dept_code in ("16", "17"), float(r.net)
+            voucher = r.entered == "C"  # entered as VOUCHER: hours as entered, no night hours
+            work = 7.5 if net == 8 and not special and not voucher else net
+            night = 0 if work < 5 or voucher else work * (0.0625 if special else 0.066667)
+            assert float(r.Work_HR) == work
+            assert float(r.Night_HR) == pytest.approx(night, abs=0.0051)
+            assert float(r.HeadCount) == pytest.approx((work + float(r.Night_HR)) / 8, abs=0.0006)
+        assert any(r.mch1_code != "-1" for r in atten)
+        bad = db.execute(text("""SELECT COUNT(*) FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
+            WHERE a.WDate = :d AND da.entry_time IS NOT NULL
+              AND (a.date_time <> CAST(da.entry_time AS CHAR) OR a.WTime <> CAST(TIME(da.entry_time) AS CHAR))"""), {"d": d})
+        assert bad.scalar() == 0
+
+        # a second run starts from the entered DUTY again and ends the same
+        again = ap.atten_process_bulk(db, 87, d, d, 1)
+        assert again["changed"] == 0
+        assert again["atten"] == {"deleted": len(atten), "inserted": len(atten)}
+        assert db.execute(rows, {"d": d}).fetchall() == atten
+
+        # the single process replaces its own shift only and ends in the same rows
+        n_c = sum(r.WShift == "C" for r in atten)
+        db.execute(text("UPDATE ATTEN SET Reason = 'keep' WHERE WDate = :d"), {"d": d})
+        assert ap.attn_process(db, 87, d, "C", 1)["atten"] == {"deleted": n_c, "inserted": n_c}
+        assert db.execute(rows, {"d": d}).fetchall() == atten
+        assert db.execute(daily, {"d": d}).fetchall() == entered
+        kept = db.execute(text("SELECT COUNT(*) FROM ATTEN WHERE WDate = :d AND Reason = 'keep'"), {"d": d}).scalar()
+        assert kept == len(atten) - n_c
+
+        # a shift without web attendance is left alone (dates that only exist as copied legacy history)
+        assert ap.attn_process(db, 87, date(2026, 6, 15), "C", 1)["atten"] == {"deleted": 0, "inserted": 0}
+    finally:
+        db.rollback()
+        db.close()
+
+
+def test_live_nbjcl_second_duty_rules():
+    """Each second-duty pair of the legacy Attn_Process, on made-up days of real workers; rolled back."""
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.sql import text
+
+    from src.config.db import get_tenant_engine
+    d = date(2026, 12, 23)
+    # shifts worked on DUTY -> those that become VOUCHER in ATTEN
+    cases = [("A1 B1 B2", "B1 B2"), ("A1 G2", "G2"), ("G1 G2", "G2"), ("A1 C", "C"), ("A2 C", "C"), ("B1 C", "C"),
+             ("B2 C", "C"), ("G1 C", "C"), ("G2 C", "C"), ("A1 B1 G1 G2 C", "B1 G2 C"),
+             ("A2 B1", ""), ("G1 B1", ""), ("A B", ""), ("A C", ""), ("B C", "")]
+    try:
+        db = sessionmaker(bind=get_tenant_engine("nbjcl"))()
+        db.execute(text("SELECT 1 FROM ATTEN LIMIT 1"))
+    except Exception as e:  # no DB access here
+        pytest.skip(f"nbjcl DB not reachable: {e}")
+    try:
+        spells = dict(db.execute(text("SELECT spell_code, MIN(spell_id) FROM spell_mst GROUP BY spell_code")).fetchall())
+        workers = db.execute(text("""SELECT o.eb_id, MIN(o.emp_code) FROM hrms_ed_official_details o
+            JOIN daily_attendance w ON w.eb_id = o.eb_id AND w.branch_id = 87 AND w.attendance_date = '2026-12-22'
+            WHERE o.active = 1 AND NOT EXISTS (SELECT 1 FROM daily_attendance x
+                                               WHERE x.eb_id = o.eb_id AND x.attendance_date = :d)
+            GROUP BY o.eb_id HAVING COUNT(DISTINCT o.emp_code) = 1 LIMIT :n"""), {"d": d, "n": len(cases)}).fetchall()
+        if len(workers) < len(cases):
+            pytest.skip("not enough free workers on the test day")
+        assert {s for worked, _ in cases for s in worked.split()} <= spells.keys()
+        for (eb_id, _), (worked, _) in zip(workers, cases):
+            for s in worked.split():
+                db.execute(text("""INSERT INTO daily_attendance (attendance_date, attendance_type, branch_id, eb_id,
+                        created_date_time, idle_hours, is_active, spell_hours, status_id, working_hours, spell_id)
+                    VALUES (:d, 'R', 87, :e, NOW(), 0, 1, 8, '3', 8, :s)"""), {"d": d, "e": eb_id, "s": spells[s]})
+        ap.atten_process_bulk(db, 87, d, d, 1)
+        got = defaultdict(dict)
+        for r in db.execute(text("""SELECT emp_code, WShift, work_type, Work_HR, Night_HR, HeadCount FROM ATTEN
+                                    WHERE WDate = :d"""), {"d": d}):
+            got[r.emp_code][r.WShift] = r.work_type
+            assert float(r.HeadCount) == pytest.approx(float(r.Work_HR + r.Night_HR) / 8, abs=0.0006)
+        for (_, ecode), (worked, vouchers) in zip(workers, cases):
+            assert got[ecode] == {s: "VOUCHER" if s in vouchers.split() else "DUTY" for s in worked.split()}, worked
     finally:
         db.rollback()
         db.close()

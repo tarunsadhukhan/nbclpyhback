@@ -26,14 +26,14 @@ QUERIES: list[Query] = [
         SELECT T0.ID, T0.entry_id AS Entry_ID, T0.WDate, T0.dept_code AS Dept_Code, T0.ocp_code AS Ocp_Code,
                T0.WShift, T0.work_type AS Work_Type, T0.emp_code AS Emp_Code, T0.Shift_HR, T0.Work_HR,
                T0.GatePass_HR, IFNULL(T0.Remarks, '') AS Reason
-        FROM vw_qm_atten T0
+        FROM ATTEN T0
         WHERE T0.WDate >= :FromDate AND T0.WDate <= :ToDate AND T0.GatePass_HR > 0
           AND IFNULL(T0.Remarks, '') = ''
         ORDER BY T0.WDate, T0.WShift, T0.dept_code, T0.emp_code"""),
 
     Query(43, "Working Extra Hours", HOURS, sql="""
         SELECT T0.WDate, T0.ECode, T0.EName, SUM(T0.Work_HR) AS Work_HR
-        FROM vw_qm_attendance_report T0
+        FROM AttendanceReport T0
         WHERE T0.WDate >= :FromDate AND T0.WDate <= :ToDate
         GROUP BY T0.WDate, T0.ECode, T0.EName
         HAVING SUM(T0.Work_HR) > CAST(:Hour AS SIGNED)
@@ -41,9 +41,9 @@ QUERIES: list[Query] = [
 
     Query(44, "Working Extra Hours Detailed", HOURS, sql="""
         SELECT T10.*, T11.WDate AS WDate_1, T11.ECode AS ECode_1, T11.EName AS EName_1, T11.Work_HR AS Work_HR_1
-        FROM vw_qm_attendance_report T10
+        FROM AttendanceReport T10
         JOIN (SELECT T0.WDate, T0.ECode, T0.EName, SUM(T0.Work_HR) AS Work_HR
-              FROM vw_qm_attendance_report T0
+              FROM AttendanceReport T0
               WHERE T0.WDate >= :FromDate AND T0.WDate <= :ToDate
               GROUP BY T0.WDate, T0.ECode, T0.EName
               HAVING SUM(T0.Work_HR) > CAST(:Hour AS SIGNED)) T11

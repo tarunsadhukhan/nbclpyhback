@@ -8,7 +8,7 @@ PayJOLeave, PayOSTL, paywagesot, PayBonusProcessed_Worker, OWages, ODPT, Shift),
 SQL translated one for one. paywages is scoped by the branch's legacy CompCode / Location (_scope).
 PayOEMP is utf8mb4_0900_ai_ci, the paywages-side mirrors utf8mb4_unicode_ci: joins add UCI.
 
-Legacy ATTEN (daily attendance) -> live daily_attendance through _attendance() / _last_attendance();
+Legacy ATTEN (daily attendance) is read through _attendance() / _last_attendance();
 the money of an OT day (legacy ATTEN FBasic/VBasic/DA/MiscEarn/Oil amounts) -> pay_attendance, which
 the VoWERP wages process fills.
 
@@ -22,6 +22,7 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
+from src.hrms.nbjclAtten import ATTEN_DA, HISTORY_FROM
 from src.hrms.nbjclAttendanceReports import _attendance, _col, _dmy, _layout, _num
 from src.hrms.wagesPayslipText import _num as _fmt, payslip_text
 from src.hrms.wagesSalaryProcess import UCI, _scope, wages_payslip_rows
@@ -59,20 +60,20 @@ def _last_attendance(db: Session, b: int, t: date) -> dict[str, dict]:
     """Per employee code, the department / shift / occupation of the latest attendance on or before
     `t` (legacy: TOP 1 ... FROM Atten WHERE WDate <= @ToDate ORDER BY WDate DESC, WShift DESC)."""
     des = {r.SHIFTID: r.DES for r in db.execute(text("SELECT SHIFTID, DES FROM Shift"))}
-    rows = db.execute(text("""
+    rows = db.execute(text(f"""
         SELECT ecode, dept_code, spell_code, occu_code FROM (
             SELECT o.emp_code AS ecode, IFNULL(d.dept_code, '') AS dept_code, IFNULL(sp.spell_code, '') AS spell_code,
                    IFNULL(g.occu_code, '') AS occu_code,
                    ROW_NUMBER() OVER (PARTITION BY da.eb_id ORDER BY da.attendance_date DESC, sp.spell_code DESC) rn
-            FROM daily_attendance da
+            FROM {ATTEN_DA} da
             JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
             LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
             LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
             LEFT JOIN designation_mst g ON g.designation_id = da.worked_designation_id
             LEFT JOIN spell_mst sp ON sp.spell_id = da.spell_id
-            WHERE da.branch_id = :b AND da.attendance_date <= :t AND da.is_active = 1
+            WHERE da.branch_id = :b AND da.attendance_date BETWEEN :hist AND :t AND da.is_active = 1
               AND CAST(da.status_id AS UNSIGNED) = 3) x
-        WHERE rn = 1"""), {"b": b, "t": t})
+        WHERE rn = 1"""), {"b": b, "t": t, "hist": HISTORY_FROM})
     # legacy W.Shift = Shift.DES of the spell (A1 / A2 / G1 -> A ...)
     return {r.ecode: {"dept": r.dept_code, "shift": des.get(r.spell_code, ""), "ocp": r.occu_code} for r in rows}
 
@@ -238,7 +239,7 @@ _REGISTER = (
 def wages_register(db, b, f, t, extra):
     """WagesRegister_NJB: the fortnight's full wages line per active mill worker.
     ponytail: legacy TP = rate type (PayOWagesRate_OCP) of the latest attendance's department /
-    occupation, else 'T'; here the same lookup on the latest daily_attendance (designation occu_code)."""
+    occupation, else 'T'; here the same lookup on the latest ATTEN row (designation occu_code)."""
     last = _last_attendance(db, b, t)
     tp = {(r.DeptCode, r.OcpCode): r.RateType for r in db.execute(text(
         "SELECT DeptCode, OcpCode, MAX(RateType) RateType FROM PayOWagesRate_OCP GROUP BY DeptCode, OcpCode"))}

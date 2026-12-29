@@ -136,7 +136,7 @@ QUERIES: list[Query] = [
         Param("FromDate", "FromDate", "date", "2023-01-01", required=True),
         Param("ToDate", "ToDate", "date", "2023-01-15", required=True),
     ), sql=f"""
-        WITH WK AS (SELECT A.ECode FROM vw_qm_attendance_report A
+        WITH WK AS (SELECT A.ECode FROM AttendanceReport A
                     WHERE A.WDate >= :FromDate AND A.WDate <= :ToDate AND A.Work_HR > 0 GROUP BY A.ECode),
              T2 AS (SELECT * FROM (SELECT W.*, RANK() OVER (PARTITION BY W.eb_id ORDER BY W.EffDate DESC) AS rk
                                    FROM PayOWagesRate W WHERE W.eb_id IS NOT NULL AND W.EffDate <= :ToDate) x

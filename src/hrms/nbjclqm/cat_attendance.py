@@ -1,7 +1,7 @@
 """NBJCL Query Manager > Attendance (legacy OQCN 2). See core.py for the conventions.
 
-Attendance always comes from vw_qm_atten / vw_qm_attendance_report (legacy ATTEN before the web cut-over, web
-daily_attendance after). The views are read one fortnight at a time at most (they push the WDate filter down) and
+Attendance always comes from ATTEN / AttendanceReport, as legacy; the Attendance Process fills ATTEN. They are
+read one fortnight at a time at most (they push the WDate filter down) and
 never joined to themselves: queries over a year or the whole history (30, 40, 41) walk the period in fortnights and
 merge in Python. SQL Server compares strings ignoring case and trailing spaces; MySQL's utf8mb4_0900_ai_ci is NO PAD,
 so EGroup values with a trailing space ('02 - SPACEL ') are compared TRIMmed here.
@@ -90,7 +90,7 @@ def _atten(db, values, by_ocp: bool, by_shift: bool) -> dict:
     _, rows = fetch(db, f"""
         SELECT CASE WHEN T0.Grade = 'OUTSIDER' THEN T0.Grade ELSE T0.EGroup END AS EGroup, T0.dept_code, {ocp}
                T0.work_type, SUM(T0.Work_HR) + SUM(T0.Night_HR) AS Work_HR
-        FROM vw_qm_attendance_report T0
+        FROM AttendanceReport T0
         WHERE T0.WDate >= :FromDate AND T0.WDate <= :ToDate {"AND T0.MainShift = :MainShift" if by_shift else ""}
         GROUP BY 1, T0.dept_code, {ocp} T0.work_type""", values)
     out: dict = {}
@@ -185,7 +185,7 @@ def run_wages_book(db, values):
         SELECT emp_code, dept_code, ocp_code, WShift, work_type, WDate, SUM(Work_HR) AS hr, SUM(Night_HR) AS nhr,
                SUM(CASE WHEN Work_HR > 0 THEN Work_HR ELSE 0 END) AS phr,
                SUM(CASE WHEN Work_HR > 0 THEN FBasic_Amt ELSE 0 END) AS amt
-        FROM vw_qm_atten WHERE WDate >= :FromDate AND WDate <= :ToDate
+        FROM ATTEN WHERE WDate >= :FromDate AND WDate <= :ToDate
         GROUP BY emp_code, dept_code, ocp_code, WShift, work_type, WDate""", values)
     g: dict = {}  # (emp, dept, ocp, shift) -> [day hours..., duty dates, W_HR]
     x: dict = {}  # (emp, dept, ocp) -> [NS_HR, OT_HR, FBasic_Amt, Work_HR]
@@ -262,7 +262,7 @@ def run_month_days_atten(db, values):
         _, rows = fetch(db, """
             SELECT ECode, EName, WDate, SUM(Work_HR) AS hr, MAX(Work_HR > 0) AS worked,
                    MAX(DeptName) AS DeptName, MAX(OcpName) AS OcpName, MAX(EGroup) AS EGroup
-            FROM vw_qm_attendance_report WHERE WDate >= :a AND WDate <= :b
+            FROM AttendanceReport WHERE WDate >= :a AND WDate <= :b
             GROUP BY ECode, EName, WDate""", {"a": a, "b": b})
         for ec, en, wd, hr, worked, dn, on, eg in rows:
             k = (_key(ec), en)
@@ -339,16 +339,8 @@ def run_month_days_wages(db, values):
 
 
 # ---------- 40 / 41: last working date / details over the whole history ----------
-# The views would have to be read over the whole history, so these read the indexed base tables instead: legacy
-# ATTEN before the cut-over (one GROUP BY scan, ~10 s) and the web daily_attendance after it, mapped as vw_qm_atten
-# maps it. The AttendanceReport joins (ODPT / Shift / OUNIT) are applied to the chosen row only.
-
-CUTOVER = date(2026, 7, 1)
-WEB_ATTEN = """
-    FROM daily_attendance da
-    JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
-    WHERE da.branch_id = 87 AND da.is_active = 1 AND CAST(da.status_id AS UNSIGNED) = 3
-      AND da.attendance_date >= :cut"""
+# AttendanceReport would have to be read over the whole history, so these scan ATTEN once (one GROUP BY, ~10 s); its
+# joins (ODPT / Shift / OUNIT) are applied to the chosen row only.
 
 
 def _report_joins(db):
@@ -360,17 +352,16 @@ def _report_joins(db):
             {_key(r[0]) for r in units})
 
 
-def _legacy_last(db, order_col: str, extra: str):
+def _last_rows(db, order_col: str, extra: str):
     """Per legacy employee, ATTEN's row with the highest <order_col> that passes AttendanceReport's joins:
     {ECode: (WDate, WShift, dept, ocp, work_type, Work_HR)}. One scan picks the top row; the few employees whose
     top row fails the joins are looked up again (emp_code is indexed) over the valid rows only."""
     names, main, units = _report_joins(db)
-    v = {"cut": CUTOVER}
     pack = (f"CONCAT({'LPAD(a.ID, 12, 0)' if order_col == 'ID' else 'a.WDate'}, CHAR(9), a.WDate, CHAR(9), "
             "IFNULL(a.WShift, ''), CHAR(9), IFNULL(a.dept_code, ''), CHAR(9), IFNULL(a.ocp_code, ''), CHAR(9), "
             "IFNULL(a.work_type, ''), CHAR(9), IFNULL(a.Work_HR, 0), CHAR(9), IFNULL(a.WUnit, ''))")
-    _, rows = fetch(db, f"SELECT a.emp_code, MAX({pack}) FROM ATTEN a WHERE a.WDate < :cut {extra} "
-                        "GROUP BY a.emp_code", v)
+    _, rows = fetch(db, f"SELECT a.emp_code, MAX({pack}) FROM ATTEN a WHERE 1 = 1 {extra} "
+                        "GROUP BY a.emp_code", {})
 
     def ok(f):
         return (_key(f[2]), _key(f[3])) in names and _key(f[1]) in main and _key(f[6]) in units
@@ -387,21 +378,15 @@ def _legacy_last(db, order_col: str, extra: str):
             JOIN ODPT d ON d.DeptCode = a.dept_code AND d.OCPCode = a.ocp_code
             JOIN Shift s ON s.SHIFTMSTID = a.WShift
             JOIN OUNIT u ON u.UCode = a.WUnit
-            WHERE a.emp_code IN ({", ".join(":" + k for k in binds)}) AND a.WDate < :cut {extra}
-            GROUP BY a.emp_code""", {**v, **binds})
+            WHERE a.emp_code IN ({", ".join(":" + k for k in binds)}) {extra}
+            GROUP BY a.emp_code""", binds)
         for ec, packed in rows:
             out[_key(ec)] = packed.split("\t")[1:]
     return {k: (date.fromisoformat(f[0][:10]), f[1], f[2], f[3], f[4], float(f[5])) for k, f in out.items()}
 
 
 def run_last_working_date(db, values):
-    last = {k: r[0] for k, r in _legacy_last(db, "WDate", "AND a.Work_HR > 0").items()}
-    _, rows = fetch(db, f"""
-        SELECT o.emp_code, MAX(da.attendance_date) {WEB_ATTEN}
-          AND IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) > 0
-        GROUP BY o.emp_code""", {"cut": CUTOVER})
-    for ec, md in rows:
-        last[_key(ec)] = date.fromisoformat(md) if isinstance(md, str) else md
+    last = {k: r[0] for k, r in _last_rows(db, "WDate", "AND a.Work_HR > 0").items()}
     _, emps = fetch(db, "SELECT ECode, EName FROM PayOEMP WHERE Grade = 'MILL-WORKMEN' ORDER BY ECode", {})
     return ["ECode", "EName", "MDate"], [[ec, en, last[_key(ec)]] for ec, en in emps if _key(ec) in last]
 
@@ -411,29 +396,8 @@ COLS_41 = ["Grade", "EGroup", "SubGroup", "WDate", "MainShift", "dept_code", "De
 
 
 def run_last_working_details(db, values):
-    v = {"cut": CUTOVER}
-    last = _legacy_last(db, "ID", "")  # ECode -> (WDate, WShift, dept, ocp, work_type, Work_HR); web rows win
-    _, rows = fetch(db, f"""
-        SELECT o.emp_code, da.attendance_date, IFNULL(sp.spell_code, ''), IFNULL(d.dept_code, ''),
-               IFNULL(g.occu_code, ''),
-               CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'C' THEN 'VOUCHER' WHEN 'O' THEN 'OT'
-                    ELSE IFNULL(da.attendance_type, '') END,
-               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)
-        FROM daily_attendance da
-        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
-        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
-        LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
-        LEFT JOIN designation_mst g ON g.designation_id = da.worked_designation_id
-        LEFT JOIN spell_mst sp ON sp.spell_id = da.spell_id
-        WHERE da.daily_atten_id IN (
-            SELECT x.id FROM (SELECT da.daily_atten_id AS id, ROW_NUMBER() OVER (
-                                  PARTITION BY da.eb_id ORDER BY da.attendance_date DESC, da.daily_atten_id DESC) AS rn
-                              {WEB_ATTEN}) x
-            WHERE x.rn = 1)""", v)
+    last = _last_rows(db, "ID", "")  # ECode -> (WDate, WShift, dept, ocp, work_type, Work_HR)
     names, main, _ = _report_joins(db)
-    for ec, wd, sh, dc, oc, wt, hr in rows:
-        if (_key(dc), _key(oc)) in names and _key(sh) in main:  # else keep the legacy row
-            last[_key(ec)] = (date.fromisoformat(wd) if isinstance(wd, str) else wd, sh, dc, oc, wt, hr)
     _, emps = fetch(db, "SELECT ECode, EName, Grade, EGroup, SubGroup FROM PayOEMP WHERE Grade = 'MILL-WORKMEN'", {})
     out = []
     for ec, en, gr, eg, sg in emps:
@@ -476,7 +440,7 @@ def _q60() -> str:
         UNION ALL
         SELECT DeptCode, DeptName, {zeros("M")}, {counts("W")}
         FROM (SELECT T1.dept_code AS DeptCode, T1.DeptName, T1.Grade, T1.EGroup, T1.ECode, T1.EName
-              FROM vw_qm_attendance_report T1
+              FROM AttendanceReport T1
               WHERE T1.Work_HR > 0 AND T1.WDate = :WDate
               GROUP BY T1.dept_code, T1.DeptName, T1.Grade, T1.EGroup, T1.ECode, T1.EName) W
         GROUP BY DeptCode, DeptName
@@ -514,7 +478,7 @@ QUERIES: list[Query] = [
         SELECT T0.ECode, T0.EName, T0.Grade, T0.EGroup, T0.SubGroup, T0.WDate, T0.MainShift, T0.WShift, T0.WTime,
                T0.Work_HR, T0.GatePass_HR, T0.work_type, T0.dept_code, T0.DeptName, T0.ocp_code, T0.OcpName,
                T0.mch1_code, T0.mch2_code, T0.Job1_code, T0.UserID
-        FROM vw_qm_attendance_report T0
+        FROM AttendanceReport T0
         WHERE T0.WDate >= :FromDate AND T0.WDate <= :ToDate
           AND (:Shift__all = 1 OR T0.MainShift IN :Shift)
           AND (:Spell__all = 1 OR T0.WShift IN :Spell)
@@ -558,7 +522,7 @@ QUERIES: list[Query] = [
         WITH ar AS (  -- referenced several times, so MySQL materialises it once
             SELECT ECode, EName, Grade, work_type, WDate, MainShift, WShift, dept_code, DeptName, ocp_code, OcpName,
                    Work_HR
-            FROM vw_qm_attendance_report WHERE WDate >= :FromDate AND WDate <= :ToDate
+            FROM AttendanceReport WHERE WDate >= :FromDate AND WDate <= :ToDate
         ),
         lw AS (  -- the row the legacy TOP 1 ... Order by MainShift Desc, WShift Desc picks, per worker / day / type
             SELECT ECode, WDate, work_type, CONCAT(dept_code, ' - ', DeptName) AS Dept,

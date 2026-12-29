@@ -4,7 +4,7 @@ screen (FrmWagesProcess_FYN), fortnight wages ("Fort Night") branch only.
 
 Legacy runs `SP_WagesProcessing`, which chains:
 
-    0 (daily_attendance -> pay_attendance rows)
+    0 (ATTEN -> pay_attendance rows; ATTEN is filled by the Attendance Process)
     1 _Daily     daily rates into ATTEN          -> pay_attendance (FBasic/DA/NS/OT/Beam/... amounts)
     2 _GetAtten  one PayWages row per employee   -> paywages (hours, flags, bank, Work_Day)
     4 _GetRate   earnings / PF / ESI / PTax / net -> paywages
@@ -39,6 +39,7 @@ from src.authorization.utils import get_current_user_with_refresh
 from src.common.utils import parse_json_body
 from src.config.db import extract_subdomain_from_request, get_tenant_engine, get_tenant_db
 from src.hrms.loanTransactions import LEGACY_SCOPE
+from src.hrms.nbjclAtten import ATTEN_DA, require_processed
 from src.hrms.wagesPayslipText import payslip_text
 
 router = APIRouter()
@@ -349,33 +350,24 @@ def run_wages_process(db: Session, branch_id: int, period_id: int, lwf_amt: floa
                             detail=f"Period {pcode} already holds {migrated} paid wage rows that were not "
                                    f"created by this process; it cannot be re-processed")
 
-    # ── 0 daily attendance -> pay_attendance (legacy ATTEN; 1:1 with the approved daily rows) ──
+    require_processed(db, f, t)
+
+    # ── 0 ATTEN -> pay_attendance (its working copy with web ids; ATTEN itself is not written) ──
     db.execute(text("DELETE FROM pay_attendance WHERE branch_id = :b AND attendance_date BETWEEN :f AND :t"), k)
-    db.execute(text("""
+    db.execute(text(f"""
         INSERT INTO pay_attendance
             (attendance_date, spell_id, eb_id, dept_id, desig_id, mech_codes, att_type, branch_id, manual,
              shift_hr, working_hrs, idle_hrs, ns_hrs, FBasic_Amt, VBasic_Amt, DA_Amt, NS_Amt, OT_Amt,
              BeamChange_Amt, Incentive_Amt, MiscEarn, Oil_Amt, HRA_Amt, HeadCount, Reason, updated_by,
              updated_date_time)
-        SELECT d.attendance_date, d.spell_id, d.eb_id, d.worked_department_id, d.worked_designation_id, mc.codes,
+        SELECT d.attendance_date, d.spell_id, d.eb_id, d.worked_department_id, d.worked_designation_id, d.mech_codes,
                d.attendance_type, d.branch_id, 1, IFNULL(d.spell_hours, 0),
                -- working_hours is gross (Work_HR + GP_HR); pay_attendance keeps the legacy net Work_HR
                IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), IFNULL(d.idle_hours, 0),
-               -- night allowance: half an hour per full 7.5-hour night shift, pro rata (legacy Atten.Night_HR:
-               -- 7.5 -> 0.50, 7 -> 0.47, 8 -> 0.53 whatever the shift's own hours)
-               IF(sp.spell_code IN ('C', 'C2', 'G3') AND d.working_hours - IFNULL(d.idle_hours, 0) > 0,
-                  ROUND(0.5 * (d.working_hours - IFNULL(d.idle_hours, 0)) / 7.5, 2), 0),
+               d.night_hours,
                0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-               IF(d.spell_hours > 0, ROUND((d.working_hours - IFNULL(d.idle_hours, 0)) / d.spell_hours, 2), 0), '', :uid, NOW()
-        FROM daily_attendance d LEFT JOIN spell_mst sp ON sp.spell_id = d.spell_id
-        -- machines aggregated once for the period (a per-row subquery here ran ~3 min: MySQL scanned
-        -- daily_ebmc_attendance for every row); machine rows are found through their parent
-        LEFT JOIN (SELECT e.daily_atten_id, GROUP_CONCAT(m.mech_code ORDER BY m.mech_code) codes
-                   FROM daily_ebmc_attendance e
-                   JOIN daily_attendance p ON p.daily_atten_id = e.daily_atten_id AND p.branch_id = :b
-                        AND p.attendance_date BETWEEN :f AND :t
-                   JOIN machine_mst m ON m.machine_id = e.mc_id
-                   WHERE e.is_active = 1 GROUP BY e.daily_atten_id) mc ON mc.daily_atten_id = d.daily_atten_id
+               d.head_count, '', :uid, NOW()
+        FROM {ATTEN_DA} d
         WHERE d.branch_id = :b AND d.attendance_date BETWEEN :f AND :t AND d.is_active = 1
           AND d.attendance_type IN ('R', 'O') AND CAST(d.status_id AS UNSIGNED) = 3
     """), {**k, "uid": int(user) if str(user).isdigit() else 0})

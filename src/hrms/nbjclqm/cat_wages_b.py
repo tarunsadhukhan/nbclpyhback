@@ -2,7 +2,7 @@
 
 paywages is scoped to the branch's legacy CompCode / Location; paywagesot and PayM_AdjHR are keyed by eb_id in
 nbjcl, so they reach the legacy ECode through hrms_ed_official_details (branch 87). Attendance is read through
-vw_qm_atten / vw_qm_attendance_report. paywages / PayOPWG are utf8mb4_unicode_ci, PayOEMP and the attendance
+ATTEN / AttendanceReport. paywages / PayOPWG are utf8mb4_unicode_ci, PayOEMP and the attendance
 views utf8mb4_0900_ai_ci: cross joins add COLLATE utf8mb4_unicode_ci.
 """
 
@@ -25,7 +25,7 @@ _LAST_WRK = f"""
     LEFT JOIN (SELECT a.emp_code {UCI} AS emp_code, CONCAT(a.dept_code, '/', a.ocp_code) AS LastWRK_Dept,
                       a.WShift AS LastWRK_Sft,
                       ROW_NUMBER() OVER (PARTITION BY a.emp_code ORDER BY a.WDate DESC, a.WShift DESC) AS rn
-               FROM vw_qm_atten a
+               FROM ATTEN a
                WHERE a.WDate >= :StartDate AND a.WDate <= :EndDate) L ON L.emp_code = T0.ECode AND L.rn = 1
     LEFT JOIN hrms_ed_official_details o ON o.emp_code {UCI} = T0.ECode AND o.branch_id = 87 AND o.active = 1
     LEFT JOIN (SELECT eb_id, SUM(Adj_HR) AS Adj_HR FROM PayM_AdjHR WHERE FNEDate = :EndDate GROUP BY eb_id) J
@@ -69,7 +69,7 @@ def _hands(detail: bool) -> str:
                IFNULL(SUM(CASE WHEN T1.work_type = 'DUTY' AND T1.WShift = 'C' THEN T1.Work_HR ELSE 0 END), 0)
                    AS `N/S HR`,
                IFNULL(SUM(CASE WHEN T1.work_type = 'OT' THEN T1.Work_HR ELSE 0 END), 0) AS `OT HR`
-        FROM vw_qm_attendance_report T1
+        FROM AttendanceReport T1
         WHERE T1.work_type IN ('DUTY', 'OT') AND T1.Grade <> 'OUTSIDER'
           AND T1.WDate >= :FromDate AND T1.WDate <= :ToDate
         GROUP BY T1.dept_code, T1.DeptName, T1.WShift{", T1.ECode, T1.EName" if detail else ""}
@@ -83,7 +83,7 @@ QUERIES: list[Query] = [
         LEFT JOIN hrms_ed_official_details o ON o.emp_code = T0.ECode AND o.branch_id = 87 AND o.active = 1
         WHERE T0.Active = 'Y' AND T0.Grade = 'MILL-WORKMEN'
           AND NOT EXISTS (SELECT 1 FROM PayOWagesRate w WHERE w.eb_id = o.eb_id)
-          AND T0.ECode IN (SELECT a.emp_code FROM vw_qm_atten a WHERE a.WDate >= :FromDate AND a.WDate <= :ToDate)"""),
+          AND T0.ECode IN (SELECT a.emp_code FROM ATTEN a WHERE a.WDate >= :FromDate AND a.WDate <= :ToDate)"""),
 
     # legacy cross join kept: each bill row is repeated for every paywages fortnight of the worker up to FNEDate
     Query(46, "02 - Elec. Meter Bal.", (Param("FNEDate", "FNEDate", "date", "2023-05-31", required=True),), note=(
@@ -132,7 +132,7 @@ QUERIES: list[Query] = [
     Query(11, "Dept/Ocp/Cat/Emp/Work HR", _from_to("2021-03-16", "2021-03-31", "FNS Date", "FNE Date"), sql="""
         SELECT dept_code AS Dept_Code, DeptName, ocp_code AS Ocp_Code, OcpName, EGroup, ECode, EName,
                SUM(Work_HR) AS Work_HR
-        FROM vw_qm_attendance_report
+        FROM AttendanceReport
         WHERE WDate >= :FromDate AND WDate <= :ToDate
         GROUP BY dept_code, DeptName, ocp_code, OcpName, EGroup, ECode, EName
         ORDER BY dept_code, ocp_code, EGroup, ECode, EName"""),
@@ -146,7 +146,7 @@ QUERIES: list[Query] = [
         FROM paywagesot T0
         JOIN hrms_ed_official_details o ON o.eb_id = T0.eb_id
         JOIN PayOEMP T1 ON T1.ECode = o.emp_code
-        LEFT JOIN (SELECT a.emp_code, SUM(a.Night_HR) AS NSHrs FROM vw_qm_atten a
+        LEFT JOIN (SELECT a.emp_code, SUM(a.Night_HR) AS NSHrs FROM ATTEN a
                    WHERE a.WDate >= :FNSDate AND a.WDate <= :FNEDate AND a.work_type = 'OT'
                    GROUP BY a.emp_code) N ON N.emp_code = o.emp_code
         WHERE T0.FNEDate = :FNEDate

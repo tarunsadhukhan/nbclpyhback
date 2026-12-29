@@ -311,29 +311,13 @@ def ecr_statement(db, b, f, t, extra):
     return cols, _layout(det, [lambda d: d["grade"]], sums, "grade", "uan")
 
 
-# First day of the live attendance (daily_attendance); AttendanceReport, the copy of the legacy table, holds
-# the days before it and is no longer filled.
-LIVE_ATTENDANCE_FROM = date(2026, 7, 1)
-
-
-def _esi_attendance_days(db, b, f: date, t: date) -> dict[str, int]:
-    """Days with more than 4 work hours (duty + OT) per ECode."""
-    k = {"b": b, "f": f, "t": t, "cut": LIVE_ATTENDANCE_FROM}
-    days: collections.Counter = collections.Counter()
-    for sql in ("""
+def _esi_attendance_days(db, f: date, t: date) -> dict[str, int]:
+    """Days with more than 4 work hours (duty + OT) per ECode, from AttendanceReport (ATTEN) as legacy."""
+    rows = db.execute(text("""
         SELECT ECode, COUNT(*) FROM (SELECT ECode, WDate FROM AttendanceReport
-            WHERE Work_Type IN ('DUTY', 'OT') AND WDate BETWEEN :f AND :t AND WDate < :cut
-              AND Grade = 'MILL-WORKMEN'
-            GROUP BY ECode, WDate HAVING SUM(Work_HR) > 4) x GROUP BY ECode""", """
-        SELECT o.emp_code, COUNT(*) FROM (SELECT eb_id, attendance_date FROM daily_attendance
-            WHERE branch_id = :b AND is_active = 1 AND CAST(status_id AS UNSIGNED) = 3
-              AND attendance_type IN ('R', 'O') AND attendance_date BETWEEN :f AND :t AND attendance_date >= :cut
-            GROUP BY eb_id, attendance_date
-            HAVING SUM(IFNULL(working_hours, 0) - IFNULL(idle_hours, 0)) > 4) x
-        JOIN hrms_ed_official_details o ON o.eb_id = x.eb_id AND o.active = 1 GROUP BY o.emp_code"""):
-        for ecode, n in db.execute(text(sql), k):
-            days[ecode] += int(n)
-    return days
+            WHERE Work_Type IN ('DUTY', 'OT') AND WDate BETWEEN :f AND :t AND Grade = 'MILL-WORKMEN'
+            GROUP BY ECode, WDate HAVING SUM(Work_HR) > 4) x GROUP BY ECode"""), {"f": f, "t": t})
+    return collections.Counter({r[0]: int(r[1]) for r in rows})
 
 
 def _esi_holidays(db, b, comp: str, f: date, t: date) -> dict[str, int]:
@@ -377,7 +361,7 @@ def esi_statement(db, b, f, t, extra):
         return {r[0]: _f(r[1]) for r in db.execute(text(sql), k)}
 
     # mill workers' days: attendance days of more than 4 work hours + adjusted days + paid holidays + leave
-    att = _esi_attendance_days(db, b, f, t)
+    att = _esi_attendance_days(db, f, t)
     adj = per_ecode(f"""
         SELECT o.emp_code, SUM(a.Adj_Day) FROM PayM_AdjHR a JOIN hrms_ed_official_details o ON o.eb_id = a.eb_id
         WHERE a.CompCode = :c AND a.FNEDate BETWEEN :f AND :t GROUP BY o.emp_code""")

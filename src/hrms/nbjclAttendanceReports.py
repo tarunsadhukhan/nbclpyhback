@@ -4,15 +4,12 @@ NBJCL Reports > Attendance Register — ports of the 16 legacy Smart-Eye Crystal
 Mounted at /api/hrmsReports/nbjcl/attendance-register.
 
 Each legacy report is a SQL command over ATTEN + PayOEMP + ODPT with Crystal groups and totals.
-Here one query reads the approved daily_attendance rows in legacy shape and each report lays its
+Here one query reads ATTEN (through nbjclAtten.ATTEN_DA) and each report lays its
 rows out in Python: group headers, details, "Total" rows per group and a "Grand Total", already
 in display order, so one generic page (ReportPanel, scroll mode) can show and export any of them.
 
-Legacy -> tenant mapping: ATTEN = daily_attendance (approved, active); WShift = spell_mst.spell_code;
-MainShift = shift_mst.shift_name; work type DUTY / OT / VOUCHER = attendance_type R / O / C; Shift_HR = spell_hours;
-GatePass_HR = idle_hours; Work_HR = working_hours - idle_hours (working_hours is gross, i.e. legacy
-Work_HR + GatePass_HR); Night_HR = 0.5 for a full night (C)
-spell; dept / occupation = worked department / designation; EGroup = category_mst.cata_desc.
+ATTEN is filled by the Attendance Process: a date shows here once it has been processed.
+MainShift = shift_mst.shift_name; dept / occupation = worked department / designation; EGroup = category_mst.cata_desc.
 
 ponytail: the tenant keeps no Grade (MILL-WORKMEN / OUTSIDER / CONTRACTOR) on attendance, so every
 worker counts as MILL-WORKMEN and the OUTSIDER / CONTRACTOR columns stay 0; and no unit (single mill), so
@@ -32,12 +29,12 @@ from sqlalchemy.sql import text
 from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
 from src.common.utils import parse_json_body
+from src.hrms.nbjclAtten import ATTEN_DA, HISTORY_FROM
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
 PERMANENT_GROUPS = ("01", "02", "03", "04", "07", "08", "09", "10", "11", "12", "13", "14", "15")
-NIGHT_SPELLS = ("C", "C2")
 
 
 # Unit of every NBJCL department (ODPT.Unit) and attendance row (AttendanceReport.Wunit)
@@ -49,15 +46,8 @@ UNIT = "01"
 
 def _attendance(db: Session, branch_id: int, f: date, t: date, *, shift: str = "", dept: str = "",
                 main_shift: str = "", machines: bool = False) -> list[dict]:
-    """Approved attendance rows of the branch in legacy ATTEN / AttendanceReport shape."""
-    mech: dict = {}
-    if machines:
-        mech = {r.daily_atten_id: r.codes for r in db.execute(text("""
-            SELECT e.daily_atten_id, GROUP_CONCAT(DISTINCT m.mech_code ORDER BY m.mech_code) AS codes
-            FROM daily_ebmc_attendance e JOIN machine_mst m ON m.machine_id = e.mc_id
-            WHERE e.branch_id = :b AND e.attendace_date BETWEEN :f AND :t AND e.is_active = 1
-            GROUP BY e.daily_atten_id"""), {"b": branch_id, "f": f, "t": t})}
-    rows = db.execute(text("""
+    """ATTEN rows of the branch in legacy AttendanceReport shape."""
+    rows = db.execute(text(f"""
         SELECT da.attendance_date AS wdate, IFNULL(sp.spell_code, '') AS wshift,
                IFNULL(sh.shift_name, '') AS main_shift, o.emp_code AS ecode,
                CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
@@ -69,8 +59,9 @@ def _attendance(db: Session, branch_id: int, f: date, t: date, *, shift: str = "
                IFNULL(da.spell_hours, 0) AS shift_hr, IFNULL(da.idle_hours, 0) AS gp_hr,
                IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr,
                IFNULL(da.attendance_source, '') AS source, da.entry_time,
-               IFNULL(cm.cata_desc, '') AS egroup, da.eb_id, da.device_id, da.created_by, da.daily_atten_id
-        FROM daily_attendance da
+               IFNULL(cm.cata_desc, '') AS egroup, da.eb_id, da.device_id, da.created_by, da.daily_atten_id,
+               da.night_hours AS night_hr, da.mech_codes
+        FROM {ATTEN_DA} da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
         LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
@@ -89,12 +80,10 @@ def _attendance(db: Session, branch_id: int, f: date, t: date, *, shift: str = "
     out = []
     for r in rows:
         m = dict(r._mapping)
-        for k in ("shift_hr", "gp_hr", "work_hr"):
+        for k in ("shift_hr", "gp_hr", "work_hr", "night_hr"):
             m[k] = float(m[k] or 0)
-        # night allowance hours: half an hour for a full night-spell shift (as the wages process counts it)
-        m["night_hr"] = 0.5 if m["wshift"] in NIGHT_SPELLS and abs(m["work_hr"] - 7.5) < 0.001 else 0.0
         m["ename"] = m["ename"] or ""
-        m["machine"] = mech.get(m["daily_atten_id"], "")
+        m["machine"] = (m.pop("mech_codes") or "") if machines else ""
         out.append(m)
     return out
 
@@ -181,6 +170,12 @@ def _presence(r: dict) -> float:
     if r["gp_hr"] and r["shift_hr"]:
         return round(1.0 - round(r["gp_hr"] / r["shift_hr"], 3), 3)
     return 1.0
+
+
+def _hands(r: dict) -> float:
+    """Hands of one attendance row = (work + night hours) / 8, as ATTEN.HeadCount (user, 2026-12-29): a full C shift
+    is 7.5 + 0.5 = 1 hand."""
+    return (r["work_hr"] + r["night_hr"]) / 8.0
 
 
 def _work_type_buckets(r: dict, value: float, retire: bool = False) -> dict:
@@ -398,14 +393,14 @@ def department_summary(db, b, f, t, extra):
 
 
 def occupation_summary(db, b, f, t, extra):
-    """OccupationWiseSummary_NJB: hands (work hours / 8) per occupation on one date."""
+    """OccupationWiseSummary_NJB: hands ((work + night hours) / 8) per occupation on one date."""
     agg: dict = collections.OrderedDict()
     for r in _attendance(db, b, t, t, shift=extra):
         if r["work_hr"] <= 0:
             continue
         k = (f"{r['dept_code']} {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
-        for c, v in _work_type_buckets(r, r["work_hr"] / 8.0).items():
+        for c, v in _work_type_buckets(r, _hands(r)).items():
             line[c] += v
     det = [{"k_dept": k[0], "desig": k[1], "ocp_code": k[2], **{c: round(v, 3) for c, v in v_.items()}} for k, v_ in sorted(agg.items())]
     sums = ["duty", "ot", "voucher", "outsider", "contractor", "others", "total"]
@@ -419,26 +414,25 @@ def absenting_list(db, b, f, t, extra):
     """DeptWiseAbsentList_NJB: active workers with no duty in the period, with their last department
     (on every row) and the fortnight their last duty fell in. Workers who never attended are left out, as in legacy."""
     cards = _card_numbers(db)
-    rows = db.execute(text("""
+    rows = db.execute(text(f"""
         SELECT o.emp_code AS ecode,
                CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
                          NULLIF(TRIM(p.last_name), '')) AS ename,
                LEFT(IFNULL(cm.cata_desc, ''), 2) AS cat, l.last_date,
-               (SELECT d.dept_code FROM daily_attendance x
-                  JOIN sub_dept_mst sd ON sd.sub_dept_id = x.worked_department_id
-                  JOIN dept_mst d ON d.dept_id = sd.dept_id
-                 WHERE x.eb_id = o.eb_id AND x.attendance_date = l.last_date AND x.attendance_type = 'R'
-                   AND x.is_active = 1 LIMIT 1) AS dcode,
+               d.dept_code AS dcode,
                (SELECT pp.TO_DATE FROM pay_period pp WHERE pp.branch_id = :b AND pp.code LIKE 'P%'
                    AND l.last_date BETWEEN pp.FROM_DATE AND pp.TO_DATE ORDER BY pp.ID LIMIT 1) AS fne_date
         FROM hrms_ed_official_details o
-        JOIN (SELECT eb_id, MAX(attendance_date) last_date FROM daily_attendance
-              WHERE branch_id = :b AND attendance_type = 'R' AND is_active = 1
-                AND CAST(status_id AS UNSIGNED) = 3 GROUP BY eb_id) l ON l.eb_id = o.eb_id
+        JOIN (SELECT eb_id, attendance_date AS last_date, worked_department_id,
+                     ROW_NUMBER() OVER (PARTITION BY eb_id ORDER BY attendance_date DESC, daily_atten_id) AS rn
+              FROM {ATTEN_DA} z
+              WHERE attendance_type = 'R' AND attendance_date >= :hist) l ON l.eb_id = o.eb_id AND l.rn = 1
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = l.worked_department_id
+        LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
         LEFT JOIN hrms_ed_personal_details p ON p.eb_id = o.eb_id
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
         WHERE o.branch_id = :b AND o.active = 1 AND IFNULL(o.emp_code, '') <> '' AND l.last_date < :f
-    """), {"b": b, "f": f})
+    """), {"b": b, "f": f, "hist": HISTORY_FROM})
     det = [{"k_dept": r.dcode or "", "grp": r.dcode or "", "ecode": r.ecode, "card": cards.get(r.ecode, ""), "cat": r.cat,
             "ename": r.ename or "", "last_date": _dmy(r.last_date), "fne_date": _dmy(r.fne_date)} for r in rows]
     det.sort(key=lambda d: (d["k_dept"], d["ecode"]))
@@ -487,7 +481,7 @@ def _date_dept(db, b, f, t, extra, hands: bool):
     rows = _attendance(db, b, f, t, dept=extra)
     for r in rows:
         r["k_dept"] = f"{r['dept_code']}-{r['dept_name']}"
-        r["val"] = r["work_hr"] / 8.0 if hands else r["work_hr"]
+        r["val"] = _hands(r) if hands else r["work_hr"]
     det = _pivot_dates(rows, ["k_dept", "work_type"], "val", days)
     det.sort(key=lambda d: (d["k_dept"], d["work_type"]))
     sums = [f"d{i}" for i in range(len(days))] + ["total"]
@@ -502,7 +496,7 @@ def date_dept_hours(db, b, f, t, extra):
 
 
 def date_dept_hands(db, b, f, t, extra):
-    """Date_Dept_WT_WHands_NJB: the same in hands (work hours / 8)."""
+    """Date_Dept_WT_WHands_NJB: the same in hands ((work + night hours) / 8)."""
     return _date_dept(db, b, f, t, extra, hands=True)
 
 
@@ -546,7 +540,7 @@ def dept_ocp_hands(db, b, f, t, extra):
             continue
         k = (f"{r['dept_code']} - {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
-        hands = (r["work_hr"] + r["night_hr"]) / 8.0
+        hands = _hands(r)
         if r["main_shift"] in ("A", "B", "C"):
             line[r["main_shift"].lower()] += hands
         line["total"] += hands
@@ -596,7 +590,7 @@ def hands_col_order(db, b: int, cata: dict) -> dict[str, tuple]:
 def daily_shift_wise_hands(db, b, f, t, extra):
     """DLY HAND.xlsx sheet FINAL ("Complement"): on one date, hands per report row, split by main
     shift A / B / C and, within each shift, by category abbreviation. Hands = (working_hours -
-    idle_hours) / 8 summed over the attendance rows, so a full 8-hour duty with no idle time is 1 hand
+    idle_hours + night_hours) / 8 summed over the attendance rows, so a full 8-hour duty with no idle time is 1 hand
     and part-hands show with 2 decimals; totals add the unrounded values.
 
     The layout is data (see dbqueries/migrations/nbjcl_hands_complement_tables.sql): sections and rows
@@ -613,11 +607,11 @@ def daily_shift_wise_hands(db, b, f, t, extra):
         raise HTTPException(status_code=400, detail="Daily Shift Wise Hands is not set up for this branch")
     default_row = next((r.row_id for r in layout if r.is_default), None)
 
-    rows = db.execute(text("""
+    rows = db.execute(text(f"""
         SELECT sd.dept_id, o.catagory_id AS cata_id, IFNULL(cm.cata_desc, 'UNASSIGNED') AS cata_desc,
                sh.shift_name AS shift, IF(da.attendance_type = 'C', 1, 0) AS is_cash,
-               SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)) / 8 AS hands
-        FROM daily_attendance da
+               SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) + IFNULL(da.night_hours, 0)) / 8 AS hands
+        FROM {ATTEN_DA} da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
         LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
