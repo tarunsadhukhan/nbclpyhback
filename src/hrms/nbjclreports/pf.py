@@ -311,9 +311,64 @@ def ecr_statement(db, b, f, t, extra):
     return cols, _layout(det, [lambda d: d["grade"]], sums, "grade", "uan")
 
 
+# First day of the live attendance (daily_attendance); AttendanceReport, the copy of the legacy table, holds
+# the days before it and is no longer filled.
+LIVE_ATTENDANCE_FROM = date(2026, 7, 1)
+
+
+def _esi_attendance_days(db, b, f: date, t: date) -> dict[str, int]:
+    """Days with more than 4 work hours (duty + OT) per ECode."""
+    k = {"b": b, "f": f, "t": t, "cut": LIVE_ATTENDANCE_FROM}
+    days: collections.Counter = collections.Counter()
+    for sql in ("""
+        SELECT ECode, COUNT(*) FROM (SELECT ECode, WDate FROM AttendanceReport
+            WHERE Work_Type IN ('DUTY', 'OT') AND WDate BETWEEN :f AND :t AND WDate < :cut
+              AND Grade = 'MILL-WORKMEN'
+            GROUP BY ECode, WDate HAVING SUM(Work_HR) > 4) x GROUP BY ECode""", """
+        SELECT o.emp_code, COUNT(*) FROM (SELECT eb_id, attendance_date FROM daily_attendance
+            WHERE branch_id = :b AND is_active = 1 AND CAST(status_id AS UNSIGNED) = 3
+              AND attendance_type IN ('R', 'O') AND attendance_date BETWEEN :f AND :t AND attendance_date >= :cut
+            GROUP BY eb_id, attendance_date
+            HAVING SUM(IFNULL(working_hours, 0) - IFNULL(idle_hours, 0)) > 4) x
+        JOIN hrms_ed_official_details o ON o.eb_id = x.eb_id AND o.active = 1 GROUP BY o.emp_code"""):
+        for ecode, n in db.execute(text(sql), k):
+            days[ecode] += int(n)
+    return days
+
+
+def _esi_holidays(db, b, comp: str, f: date, t: date) -> dict[str, int]:
+    """Paid holidays per ECode: the Holiday Process rows and the legacy copy, each holiday once."""
+    k = {"b": b, "c": comp, "f": f, "t": t}
+    found = {(r[0], r[1]) for sql in (
+        "SELECT ECode, HolidayDate FROM PayWHoliday WHERE CompCode = :c AND EDate BETWEEN :f AND :t",
+        """SELECT o.emp_code, h.holiday_date FROM hrms_holiday_transactions t
+           JOIN holiday_master h ON h.holiday_id = t.holiday_id
+           JOIN hrms_ed_official_details o ON o.eb_id = t.eb_id AND o.active = 1
+           WHERE t.branch_id = :b AND h.holiday_date BETWEEN :f AND :t""") for r in db.execute(text(sql), k)}
+    return collections.Counter(e for e, _ in found)
+
+
+def _esi_leave_days(db, b, comp: str, f: date, t: date) -> dict[str, float]:
+    """Leave days per ECode of the leaves lying wholly in the period, as legacy: the approved leave entries
+    and the legacy copy, each leave once (LeaveDays = every day From..To)."""
+    k = {"b": b, "c": comp, "f": f, "t": t}
+    found = {(r[0], r[1], r[2]): float((r[2] - r[1]).days + 1) for r in db.execute(text("""
+        SELECT o.emp_code, l.leave_from_date, l.leave_to_date FROM leave_transactions l
+        JOIN hrms_ed_official_details o ON o.eb_id = l.eb_id AND o.active = 1
+        WHERE l.branch_id = :b AND l.status = '3' AND l.leave_from_date >= :f AND l.leave_to_date <= :t"""), k)}
+    found.update({(r[0], r[1], r[2]): _f(r[3]) for r in db.execute(text("""
+        SELECT ECode, FromDate, ToDate, SUM(LeaveDays) FROM PayJOLeave
+        WHERE CompCode = :c AND FromDate >= :f AND ToDate <= :t GROUP BY ECode, FromDate, ToDate"""), k)})
+    days: collections.Counter = collections.Counter()
+    for (ecode, _, _), n in found.items():
+        days[ecode] += n
+    return days
+
+
 def esi_statement(db, b, f, t, extra):
     """Excel_ESIStatement: the ESIC monthly contribution per insured person for the month of the To
-    date — days worked (capped at the month's days), ESI wages and both contributions."""
+    date — days worked (capped at the month's days), ESI wages and both contributions. One flat list
+    (mill workers, then staff) without group or total rows, as the legacy Excel file."""
     comp, loc = _scope(b)
     k = {"c": comp, "l": loc, **_month(t), "f": f}
     wday = t.day
@@ -322,17 +377,11 @@ def esi_statement(db, b, f, t, extra):
         return {r[0]: _f(r[1]) for r in db.execute(text(sql), k)}
 
     # mill workers' days: attendance days of more than 4 work hours + adjusted days + paid holidays + leave
-    att = per_ecode(f"""
-        SELECT ECode, COUNT(*) FROM (SELECT ECode, WDate FROM AttendanceReport
-            WHERE Work_Type IN ('DUTY', 'OT') AND WDate BETWEEN :f AND :t AND Grade = 'MILL-WORKMEN'
-            GROUP BY ECode, WDate HAVING SUM(Work_HR) > 4) x GROUP BY ECode""")
+    att = _esi_attendance_days(db, b, f, t)
     adj = per_ecode(f"""
         SELECT o.emp_code, SUM(a.Adj_Day) FROM PayM_AdjHR a JOIN hrms_ed_official_details o ON o.eb_id = a.eb_id
         WHERE a.CompCode = :c AND a.FNEDate BETWEEN :f AND :t GROUP BY o.emp_code""")
-    hol = per_ecode("SELECT ECode, COUNT(*) FROM PayWHoliday WHERE CompCode = :c AND EDate BETWEEN :f AND :t "
-                    "GROUP BY ECode")
-    leave = per_ecode("SELECT ECode, SUM(LeaveDays) FROM PayJOLeave WHERE CompCode = :c AND FromDate >= :f "
-                      "AND ToDate <= :t GROUP BY ECode")
+    hol, leave = _esi_holidays(db, b, comp, f, t), _esi_leave_days(db, b, comp, f, t)
     stl = per_ecode("SELECT ECode, SUM(LeaveDays) FROM PayJOLeave WHERE CompCode = :c AND LeaveType = 'STL Leave' "
                     "AND FNEDate = :t GROUP BY ECode")
     matt = {r[0]: (_f(r[1]), r[2]) for r in db.execute(text("""
@@ -364,15 +413,16 @@ def esi_statement(db, b, f, t, extra):
             wages, emp_c = _r(_f(r.esi_gross)), _f(r.esi_amt)
             empr_c = _r(_f(r.esi_gross) * 3.25 / 100)
         det.append({"grade": r.Grade, "empno": e, "ipno": r.esi or "", "ename": r.ename or "",
-                    "days": min(days, wday), "wages": wages, "emp_c": emp_c, "empr_c": empr_c})
+                    "ecode": e, "days": min(days, wday), "wages": wages, "emp_c": emp_c, "empr_c": empr_c})
     det.sort(key=lambda d: (d["grade"], d["empno"].upper()))
     for i, d in enumerate(det, start=1):
         d["sl"] = i
-    cols = [_col("grade", "Grade", width=130), _num("sl", "SL", 60), _col("empno", "EMPNO", width=100),
-            _col("ipno", "IPNO", width=130), _col("ename", "NAME", width=220), _num("days", "No.of Days Worked", 120),
+    cols = [{**_num("sl", "SL", 70), "decimals": 0}, _col("grade", "Grade", width=150),
+            _col("empno", "EMPNO", width=100), _col("ipno", "IPNO", width=130), _col("ecode", "ECode", width=100),
+            _col("ename", "NAME", width=220), _num("days", "No.of Days Worked", 120),
             _num("wages", "Total Wages", 110), _num("emp_c", "Employee's Cont.", 120),
             _num("empr_c", "Employer's Cont.", 120)]
-    return cols, _layout(det, [lambda d: d["grade"]], ["days", "wages", "emp_c", "empr_c"], "grade", "empno")
+    return cols, det
 
 
 def ptax_statement(db, b, f, t, extra):
