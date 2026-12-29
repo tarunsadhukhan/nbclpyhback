@@ -11,7 +11,7 @@
   det  every attendance row of the date, legacy AttendanceReport columns.
   ocp  per department, hands per occupation x category, as =hours/8.
 
-Hands = (working - idle hours) / 8 of the ATTEN rows of the date (filled by the Attendance Process); work type
+Hands = (working - idle + night hours) / 8 of the ATTEN rows of the date (filled by the Attendance Process); work type
 Duty = attendance types R and O, VCH = anything else (C = voucher). A worked department that is on no
 row of the workbook gets a row of its own above Total Mill Hands, so no hands are lost; a category that
 fits no column gets a column of its own. The typed figures are saved per branch and date
@@ -89,7 +89,8 @@ def _rows(db, b, t) -> list[dict]:
                CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT' WHEN 'C' THEN 'VOUCHER'
                     ELSE UPPER(IFNULL(da.attendance_type, '')) END AS work_type,
                IFNULL(da.idle_hours, 0) AS gp_hr,
-               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr, IFNULL(us.name, IFNULL(da.created_by, '')) AS userid
+               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr,
+               IFNULL(da.night_hours, 0) AS night_hr, IFNULL(us.name, IFNULL(da.created_by, '')) AS userid
         FROM {ATTEN_DA} da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
@@ -104,12 +105,13 @@ def _rows(db, b, t) -> list[dict]:
           AND CAST(da.status_id AS UNSIGNED) = 3
         ORDER BY d.dept_code, g.desig, o.emp_code"""), {"b": b, "t": t}):
         m = dict(r._mapping)
-        m["work_hr"], m["gp_hr"] = float(m["work_hr"] or 0), float(m["gp_hr"] or 0)
+        for k in ("work_hr", "night_hr", "gp_hr"):
+            m[k] = float(m[k] or 0)
         if m["work_hr"] <= 0:
             continue
         codes = (m.pop("mech_codes") or "").split(",")
         m["mch1"], m["mch2"] = codes[0], (codes[1] if len(codes) > 1 else "")
-        m["grade"], m["hands"] = "MILL-WORKMEN", m["work_hr"] / 8.0
+        m["grade"], m["hands"] = "MILL-WORKMEN", (m["work_hr"] + m["night_hr"]) / 8.0
         m["ename"] = (m["ename"] or "").strip()
         out.append(m)
     return out

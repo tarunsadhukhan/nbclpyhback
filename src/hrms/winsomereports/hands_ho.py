@@ -335,7 +335,7 @@ def _sheet_ocp(ws, company, t, rows, depts, cat_of=None, cat_order=None):
         ocps: dict = {}
         for x in mine:
             line = ocps.setdefault((str(x["ocp"]), x["oname"]), {})
-            line[cat_of(x)] = line.get(cat_of(x), 0.0) + x["work_hr"]
+            line[cat_of(x)] = line.get(cat_of(x), 0.0) + x["work_hr"] + x.get("night_hr", 0.0)  # night: NBJCL
         top = r
         for (ocp, oname), line in sorted(ocps.items(), key=lambda kv: (int(kv[0][0]) if kv[0][0].isdigit() else 0, kv[0][1])):
             ws.cell(r, 1, int(ocp) if ocp.isdigit() else ocp)

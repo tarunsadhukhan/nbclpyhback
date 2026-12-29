@@ -138,12 +138,12 @@ def test_cash_contractor_is_placed_by_department_not_contractor_row():
     assert heads["A K"] not in d["303 - Cont.Labour (P/Rated)"]
 
 
-def test_hands_are_work_hours_less_idle_over_eight():
-    # the query sums (working_hours - idle_hours) / 8, so part-hands arrive as fractions
+def test_hands_are_work_less_idle_plus_night_hours_over_eight():
+    # the query sums (working_hours - idle_hours + night_hours) / 8, so part-hands arrive as fractions
     sql_db = _db([])
     daily_shift_wise_hands(sql_db, 87, DAY, DAY, "")
     sql = str(sql_db.execute.call_args_list[3].args[0])
-    assert "SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)) / 8" in sql
+    assert "SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) + IFNULL(da.night_hours, 0)) / 8" in sql
     assert "COUNT(DISTINCT" not in sql
     _, heads, d, _ = _run([
         _hand(1, "A", 84, 2.5),               # e.g. two full shifts + a half day after a gate pass

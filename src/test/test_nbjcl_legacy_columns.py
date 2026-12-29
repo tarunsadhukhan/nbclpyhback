@@ -40,6 +40,16 @@ def test_occupation_code_page_no_and_serial_first():
     assert _run(att.time_report)[0][1:3] == ["SL No.", "ECode"]
 
 
+def test_hands_count_night_hours():
+    """A full C shift is 7.5 work + 0.5 night hours = 1 hand."""
+    row = {**ROW, "wshift": "C", "main_shift": "C", "gp_hr": 0.0, "work_hr": 7.5, "night_hr": 0.5}
+    for build in (att.occupation_summary, att.date_dept_hands, att.dept_ocp_hands):
+        with patch.object(att, "_attendance", return_value=[dict(row)]):
+            assert build(None, 1, DAY, DAY, "")[1][-1]["total"] == 1.0, build.__name__
+    with patch.object(att, "_attendance", return_value=[dict(row)]):
+        assert att.date_dept_hours(None, 1, DAY, DAY, "")[1][-1]["total"] == 7.5
+
+
 def test_registered_user_numbers_restart_per_user():
     faces = [{"ecode": e, "ename": e, "created": datetime(2026, 11, d), "userid": u}
              for e, d, u in (("1", 1, "a"), ("2", 2, "a"), ("3", 1, "b"))]

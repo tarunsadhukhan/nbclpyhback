@@ -172,6 +172,12 @@ def _presence(r: dict) -> float:
     return 1.0
 
 
+def _hands(r: dict) -> float:
+    """Hands of one attendance row = (work + night hours) / 8, as ATTEN.HeadCount (user, 2026-12-29): a full C shift
+    is 7.5 + 0.5 = 1 hand."""
+    return (r["work_hr"] + r["night_hr"]) / 8.0
+
+
 def _work_type_buckets(r: dict, value: float, retire: bool = False) -> dict:
     """Spread one row's value over the legacy grade / work-type columns."""
     b = dict.fromkeys(("duty", "ot", "voucher", "other", "outsider", "contractor", "retire", "others"), 0.0)
@@ -387,14 +393,14 @@ def department_summary(db, b, f, t, extra):
 
 
 def occupation_summary(db, b, f, t, extra):
-    """OccupationWiseSummary_NJB: hands (work hours / 8) per occupation on one date."""
+    """OccupationWiseSummary_NJB: hands ((work + night hours) / 8) per occupation on one date."""
     agg: dict = collections.OrderedDict()
     for r in _attendance(db, b, t, t, shift=extra):
         if r["work_hr"] <= 0:
             continue
         k = (f"{r['dept_code']} {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
-        for c, v in _work_type_buckets(r, r["work_hr"] / 8.0).items():
+        for c, v in _work_type_buckets(r, _hands(r)).items():
             line[c] += v
     det = [{"k_dept": k[0], "desig": k[1], "ocp_code": k[2], **{c: round(v, 3) for c, v in v_.items()}} for k, v_ in sorted(agg.items())]
     sums = ["duty", "ot", "voucher", "outsider", "contractor", "others", "total"]
@@ -475,7 +481,7 @@ def _date_dept(db, b, f, t, extra, hands: bool):
     rows = _attendance(db, b, f, t, dept=extra)
     for r in rows:
         r["k_dept"] = f"{r['dept_code']}-{r['dept_name']}"
-        r["val"] = r["work_hr"] / 8.0 if hands else r["work_hr"]
+        r["val"] = _hands(r) if hands else r["work_hr"]
     det = _pivot_dates(rows, ["k_dept", "work_type"], "val", days)
     det.sort(key=lambda d: (d["k_dept"], d["work_type"]))
     sums = [f"d{i}" for i in range(len(days))] + ["total"]
@@ -490,7 +496,7 @@ def date_dept_hours(db, b, f, t, extra):
 
 
 def date_dept_hands(db, b, f, t, extra):
-    """Date_Dept_WT_WHands_NJB: the same in hands (work hours / 8)."""
+    """Date_Dept_WT_WHands_NJB: the same in hands ((work + night hours) / 8)."""
     return _date_dept(db, b, f, t, extra, hands=True)
 
 
@@ -534,7 +540,7 @@ def dept_ocp_hands(db, b, f, t, extra):
             continue
         k = (f"{r['dept_code']} - {r['dept_name']}", r["desig"], r["ocp_code"])
         line = agg.setdefault(k, collections.defaultdict(float))
-        hands = (r["work_hr"] + r["night_hr"]) / 8.0
+        hands = _hands(r)
         if r["main_shift"] in ("A", "B", "C"):
             line[r["main_shift"].lower()] += hands
         line["total"] += hands
@@ -584,7 +590,7 @@ def hands_col_order(db, b: int, cata: dict) -> dict[str, tuple]:
 def daily_shift_wise_hands(db, b, f, t, extra):
     """DLY HAND.xlsx sheet FINAL ("Complement"): on one date, hands per report row, split by main
     shift A / B / C and, within each shift, by category abbreviation. Hands = (working_hours -
-    idle_hours) / 8 summed over the attendance rows, so a full 8-hour duty with no idle time is 1 hand
+    idle_hours + night_hours) / 8 summed over the attendance rows, so a full 8-hour duty with no idle time is 1 hand
     and part-hands show with 2 decimals; totals add the unrounded values.
 
     The layout is data (see dbqueries/migrations/nbjcl_hands_complement_tables.sql): sections and rows
@@ -604,7 +610,7 @@ def daily_shift_wise_hands(db, b, f, t, extra):
     rows = db.execute(text(f"""
         SELECT sd.dept_id, o.catagory_id AS cata_id, IFNULL(cm.cata_desc, 'UNASSIGNED') AS cata_desc,
                sh.shift_name AS shift, IF(da.attendance_type = 'C', 1, 0) AS is_cash,
-               SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0)) / 8 AS hands
+               SUM(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) + IFNULL(da.night_hours, 0)) / 8 AS hands
         FROM {ATTEN_DA} da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
