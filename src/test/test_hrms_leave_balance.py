@@ -52,6 +52,9 @@ def test_non_working_days_come_off_holidays_first():
     assert leave_dates(f, t, {date(2026, 10, 20)}, 1) == [date(2026, 10, d) for d in (18, 19, 21, 22)]
     assert leave_dates(f, t, {date(2026, 10, 20)}, 2) == [date(2026, 10, d) for d in (18, 19, 21)]
     assert len(leave_dates(f, t, {date(2026, 10, 20)}, 0)) == 5
+    # the day off itself, not the last day; 2026-10-18 is a Sunday
+    assert leave_dates(f, t, {date(2026, 10, 20)}, 2, "SUN") == [date(2026, 10, d) for d in (19, 21, 22)]
+    assert leave_dates(f, t, {date(2026, 10, 18)}, 1, "SUN") == [date(2026, 10, d) for d in (19, 20, 21, 22)]
 
 
 FORTNIGHT = Row(name="DEC/26/01", to_date=date(2026, 12, 15))
@@ -99,7 +102,9 @@ def _create(controlled, take=None):
     db.execute.return_value.fetchone.return_value = Row(next_id=7)
     with patch.object(leaveRequest, "parse_json_body", return_value=BODY), \
             patch.object(leaveRequest, "is_balance_controlled", return_value=controlled), \
-            patch.object(leaveRequest, "take_balance", side_effect=take) as taken:
+            patch.object(leaveRequest, "take_balance", side_effect=take) as taken, \
+            patch.object(leaveRequest, "write_leave_days") as days:
+        taken.days = days
         try:
             leaveRequest.leave_request_create(None, None, db, {"user_id": 1})
         except HTTPException as ex:
@@ -111,6 +116,18 @@ def test_create_over_balance_is_not_saved():
     db, _, ex = _create(True, HTTPException(status_code=400, detail="exceed"))
     assert ex.status_code == 400
     db.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("controlled", [True, False])
+def test_leave_is_approved_as_it_is_saved(controlled):
+    db, taken, ex = _create(controlled)
+    assert ex is None
+    insert = next(c.args[1] for c in db.execute.call_args_list if "INSERT INTO leave_transactions" in str(c.args[0]))
+    assert insert["status"] == 3
+    # the paid days are written with the approval
+    assert taken.days.called is controlled
+    if controlled:
+        assert taken.days.call_args.args[1:4] == (7, 87, 1) and isinstance(taken.days.call_args.args[4], date)
 
 
 def test_create_of_other_leave_types_is_unchanged():
@@ -142,3 +159,27 @@ def test_available_list_is_one_row_per_employee_with_usable_years_only():
     db.execute.return_value = _result([r(1, 2024, 5), r(1, 2025, 12), r(2, 2024, 0), r(2, 2025, -3)])
     rows = get_available_leave(db, 87)
     assert [(x["eb_no"], x["years"], x["total"]) for x in rows] == [("01", {"2024": 5, "2025": 12}, 17)]
+
+
+@pytest.mark.parametrize("day, names", [
+    (date(2026, 3, 5), ["5", "4", "3", "2", "1"]),   # two before, today's, two after
+    (date(2026, 3, 10), ["5", "4", "3", "2", "1"]),  # last day of the fortnight
+    (date(2026, 1, 5), ["3", "2", "1"]),
+    (date(2026, 6, 1), ["6", "5"]),                  # after the last fortnight there is
+])
+def test_fortnights_around_a_day(day, names):
+    ends = [date(2026, 1, 10), date(2026, 2, 10), date(2026, 3, 10), date(2026, 4, 10), date(2026, 5, 10),
+            date(2026, 5, 25)]
+    db = MagicMock()
+    db.execute.return_value.fetchall.return_value = [
+        Row(_mapping={"pay_period_id": i, "name": str(i), "to_date": end}) for i, end in enumerate(ends, 1)]
+    assert [p["name"] for p in leaveBalance.get_fortnights_around(db, 87, day)] == names
+
+
+def test_fortnights_from_the_start():
+    ends = [date(2026, m, 10) for m in range(1, 9)]
+    db = MagicMock()
+    db.execute.return_value.fetchall.return_value = [
+        Row(_mapping={"pay_period_id": i, "name": str(i), "to_date": end}) for i, end in enumerate(ends, 1)]
+    rows = leaveBalance.get_fortnights_around(db, 87, date(2026, 5, 1), from_start=True)
+    assert [p["name"] for p in rows] == ["7", "6", "5", "4", "3", "2", "1"]

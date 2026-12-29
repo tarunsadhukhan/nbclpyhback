@@ -164,10 +164,10 @@ GROUP BY
 
 -- =====================================================================================
 -- 4. STL Days  ->  stl_days
---    Approved (status 3) days of payable leave types. A paid leave is entered in a fortnight
---    (leave_ledger_allocation.pay_period_id) and paid whole in it, whatever its dates, as legacy
---    pays PayJOLeave by its FNEDate. A leave without a period is paid by its dates.
---    Branch 87 has no leave type named STL; its paid-leave types are the payable = 'Y' ones.
+--    Paid leaves processed for this fortnight (PayOSTL.FNEDate), as legacy pays them: the Leave Process
+--    screen picks the fortnight, so neither the leave's dates nor the fortnight it was entered in count.
+--    BaseDocEntry is the leave's document number: the legacy one, or the leave id when entered here.
+--    A leave has one allocation row per leave year, hence the DISTINCT.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -177,42 +177,28 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
     updt_from
 )
 SELECT
-    x.eb_id,
+    lt.eb_id,
     @period_id,
-    SUM(x.days) AS stldays,
+    SUM(s.LeaveDays) AS stldays,
     'STL'
-FROM (
-    SELECT lt.eb_id, SUM(a.days_taken) AS days
-    FROM nbjcl.leave_ledger_allocation a
-    INNER JOIN nbjcl.leave_transactions lt
-        ON lt.leave_transaction_id = a.leave_transaction_id
-    INNER JOIN nbjcl.hrms_leave_types_mst ltm
-        ON ltm.leave_type_id = lt.leave_type_id
-    WHERE a.pay_period_id = @period_id
-      AND lt.branch_id = @branch_id
-      AND lt.status = '3'
-      AND ltm.payable = 'Y'
-    GROUP BY lt.eb_id
-    UNION ALL
-    SELECT lt.eb_id, COUNT(DISTINCT ltd.leave_date) AS days
-    FROM nbjcl.leave_transactions lt
-    INNER JOIN nbjcl.leave_tran_details ltd
-        ON ltd.ltran_id = lt.leave_transaction_id
-        AND ltd.is_active = 1
-    INNER JOIN nbjcl.hrms_leave_types_mst ltm
-        ON ltm.leave_type_id = lt.leave_type_id
-    WHERE lt.branch_id = @branch_id
-      AND lt.status = '3'
-      AND ltm.payable = 'Y'
-      AND ltd.leave_date BETWEEN @from_date AND @to_date
-      AND NOT EXISTS (
-          SELECT 1 FROM nbjcl.leave_ledger_allocation a
-          WHERE a.leave_transaction_id = lt.leave_transaction_id AND a.pay_period_id IS NOT NULL
-      )
-    GROUP BY lt.eb_id
-) x
+FROM nbjcl.PayOSTL s
+INNER JOIN (
+    SELECT DISTINCT
+        leave_transaction_id,
+        COALESCE(legacy_doc_entry, leave_transaction_id) AS doc_no
+    FROM nbjcl.leave_ledger_allocation
+    WHERE leave_transaction_id IS NOT NULL
+) a
+    ON a.doc_no = s.BaseDocEntry
+INNER JOIN nbjcl.leave_transactions lt
+    ON lt.leave_transaction_id = a.leave_transaction_id
+WHERE s.CompCode = 'NJB'
+  AND s.Location = 'FACTORY'
+  AND s.FNEDate = @to_date
+  AND lt.branch_id = @branch_id
+  AND lt.status = '3'
 GROUP BY
-    x.eb_id;
+    lt.eb_id;
 
 
 -- =====================================================================================
