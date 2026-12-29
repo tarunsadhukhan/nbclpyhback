@@ -195,14 +195,15 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
         assert (mine["G1"].work_type, mine["C"].work_type) == ("DUTY", "VOUCHER")
         # Work_HR = working - idle hours, but a full C shift is 7.5 outside depts 16 / 17; night hours follow it
         c_rows = db.execute(text("""SELECT a.dept_code, a.Work_HR, a.Night_HR, a.HeadCount,
-                da.working_hours - IFNULL(da.idle_hours, 0) AS net
+                da.working_hours - IFNULL(da.idle_hours, 0) AS net, da.attendance_type AS entered
             FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
             WHERE a.WDate = :d AND a.WShift = 'C'"""), {"d": d}).fetchall()
         assert c_rows
         for r in c_rows:
             special, net = r.dept_code in ("16", "17"), float(r.net)
-            work = 7.5 if net == 8 and not special else net
-            night = 0 if work < 5 else work * (0.0625 if special else 0.066667)
+            voucher = r.entered == "C"  # entered as VOUCHER: hours as entered, no night hours
+            work = 7.5 if net == 8 and not special and not voucher else net
+            night = 0 if work < 5 or voucher else work * (0.0625 if special else 0.066667)
             assert float(r.Work_HR) == work
             assert float(r.Night_HR) == pytest.approx(night, abs=0.0051)
             assert float(r.HeadCount) == pytest.approx((work + float(r.Night_HR)) / 8, abs=0.0006)
