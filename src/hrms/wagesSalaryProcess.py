@@ -913,6 +913,9 @@ def run_wages_data_collection(db: Session, branch_id: int, period_id: int, lwf_a
         raise HTTPException(status_code=409,
                             detail=f"Period {p['code']} already holds {migrated} wage rows that were not "
                                    f"created by this process; it cannot be re-processed")
+    from src.hrms.leaveProcess import refuse_unprocessed_paid_leaves  # imports this module
+
+    refuse_unprocessed_paid_leaves(db, branch_id, p)
     lines = [ln for ln in _COLLECTION_SQL.read_text(encoding="utf-8").splitlines()
              if not ln.lstrip().startswith("--")]
     # the script is written against the nbjcl schema; run it in the tenant's own database

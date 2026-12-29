@@ -1049,6 +1049,7 @@ class LeaveTransactions(Base):
 	updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 	updated_date_time: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 	non_working_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+	day_off: Mapped[str | None] = mapped_column(String(3), nullable=True)  # migration add_leave_day_off.sql
 
 class LeaveTranDetails(Base):
 	__tablename__ = "leave_tran_details"

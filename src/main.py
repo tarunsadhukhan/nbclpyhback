@@ -159,6 +159,7 @@ from src.hrms.payRoll import router as hrms_pay_roll_router
 from src.hrms.payComponent import router as hrms_pay_component_router
 from src.hrms.leaveType import router as hrms_leave_type_router
 from src.hrms.leaveRequest import router as hrms_leave_request_router
+from src.hrms.leaveProcess import router as hrms_leave_process_router
 from src.hrms.attendance import router as hrms_attendance_router
 from src.hrms.payslipPrintComponent import router as hrms_payslip_print_component_router
 from src.hrms.bioAttendance import router as hrms_bio_attendance_router
@@ -381,6 +382,7 @@ app.include_router(hrms_pay_roll_router, prefix="/api/hrms", tags=["hrms-pay-rol
 app.include_router(hrms_pay_component_router, prefix="/api/hrms", tags=["hrms-pay-component"])
 app.include_router(hrms_leave_type_router, prefix="/api/hrmsMasters", tags=["hrms-masters"])
 app.include_router(hrms_leave_request_router, prefix="/api/hrms", tags=["hrms-leave-request"])
+app.include_router(hrms_leave_process_router, prefix="/api/hrms", tags=["hrms-leave-process"])
 app.include_router(hrms_attendance_router, prefix="/api/hrms", tags=["hrms-attendance"])
 app.include_router(hrms_payslip_print_component_router, prefix="/api/hrms", tags=["hrms-payslip-print-component"])
 app.include_router(hrms_bio_attendance_router, prefix="/api/hrmsMasters", tags=["hrms-bio-attendance"])

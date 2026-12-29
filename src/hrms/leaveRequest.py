@@ -15,10 +15,13 @@ Endpoints (registered under /api/hrms):
     PUT  /leave_request_reject/{id}
     GET  /leave_ledger/{eb_no}
     GET  /leave_available_list
+    GET  /leave_periods
+    GET  /leave_list_periods
     GET  /worker_by_eb_no/{eb_no}
+    GET  /leave_employees
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from sqlalchemy.orm import Session
@@ -28,8 +31,9 @@ from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
 from src.common.utils import parse_json_body
 from src.hrms.leaveBalance import (
+    DAYS_OF_WEEK,
     get_available_leave,
-    get_fortnights,
+    get_fortnights_around,
     get_saved_allocation,
     get_saved_fortnight,
     get_year_balances,
@@ -38,23 +42,30 @@ from src.hrms.leaveBalance import (
     take_balance,
     write_leave_days,
 )
+from src.hrms.leaveProcess import open_fortnights, refuse_locked_fortnight
 
 router = APIRouter()
 
 # Status workflow IDs (kept in sync with the frontend STATUS_LABELS map).
-STATUS_PENDING_APPROVAL = 20
 STATUS_APPROVED = 3
 STATUS_REJECTED = 4
+STATUS_CANCELLED = 6
 # Statuses from which a request can still be approved / rejected / edited.
 PENDING_STATUSES = (1, 20, 21)
-LOCKED_STATUSES = (STATUS_APPROVED, STATUS_REJECTED)
+LOCKED_STATUSES = (STATUS_APPROVED, STATUS_REJECTED, STATUS_CANCELLED)
 
 
 # ─── SQL Queries ────────────────────────────────────────────────────
 
 
-def get_leave_request_list_query():
-    return text("""
+def get_leave_request_list_query(has_day_off: bool, has_periods: bool):
+    period_join = """
+        LEFT JOIN (
+            SELECT leave_transaction_id, MAX(pay_period_id) AS pay_period_id
+            FROM leave_ledger_allocation WHERE leave_transaction_id IS NOT NULL GROUP BY leave_transaction_id
+        ) a ON a.leave_transaction_id = lt.leave_transaction_id
+        LEFT JOIN pay_period pp ON pp.ID = a.pay_period_id""" if has_periods else ""
+    return text(f"""
         SELECT
             lt.leave_transaction_id,
             lt.leave_transaction_id                          AS id,
@@ -68,17 +79,20 @@ def get_leave_request_list_query():
             ltp.leave_type_description                       AS leave_type,
             lt.leave_from_date,
             lt.leave_to_date,
+            {'pp.name' if has_periods else 'NULL'}           AS period_name,
             lt.non_working_days,
+            {'lt.day_off' if has_day_off else 'NULL'}        AS day_off,
             lt.leave_purpose,
             CAST(lt.status AS UNSIGNED)                      AS status
         FROM leave_transactions lt
         LEFT JOIN hrms_ed_official_details o   ON o.eb_id = lt.eb_id AND o.active = 1
         LEFT JOIN hrms_ed_personal_details  p  ON p.eb_id = lt.eb_id
-        LEFT JOIN hrms_leave_types_mst      ltp ON ltp.leave_type_id = lt.leave_type_id
+        LEFT JOIN hrms_leave_types_mst      ltp ON ltp.leave_type_id = lt.leave_type_id{period_join}
         WHERE lt.branch_id = :branch_id
           AND (:leave_type_id IS NULL OR lt.leave_type_id = :leave_type_id)
           AND (:eb_no IS NULL OR o.emp_code = :eb_no)
           AND (:status_id IS NULL OR CAST(lt.status AS UNSIGNED) = :status_id)
+          AND (:pay_period_id IS NULL{' OR a.pay_period_id = :pay_period_id' if has_periods else ''})
           AND (:search IS NULL
                OR p.first_name LIKE :search
                OR p.last_name LIKE :search
@@ -134,6 +148,29 @@ def get_worker_by_eb_no_query():
     """)
 
 
+def get_worker_leave_info_query():
+    """Department and last attendance date of an employee."""
+    return text("""
+        SELECT COALESCE(d.dept_desc, '') AS department,
+               (SELECT MAX(da.attendance_date) FROM daily_attendance da
+                WHERE da.eb_id = o.eb_id AND da.is_active = 1) AS last_working_date
+        FROM hrms_ed_official_details o
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = o.sub_dept_id
+        LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
+        WHERE o.eb_id = :eb_id AND o.active = 1
+    """)
+
+
+def get_worker_holidays_query():
+    """Holidays of an employee, from one year back."""
+    return text("""
+        SELECT DISTINCT h.holiday_date FROM hrms_holiday_transactions t
+        JOIN holiday_master h ON h.holiday_id = t.holiday_id AND h.status = 3
+        WHERE t.eb_id = :eb_id AND h.holiday_date >= CURDATE() - INTERVAL 1 YEAR
+        ORDER BY h.holiday_date
+    """)
+
+
 def get_leave_taken_query():
     """Leaves already taken this month / year per leave type for an employee."""
     return text("""
@@ -177,6 +214,38 @@ def _require_branch_id(request: Request) -> int:
     return int(branch_id)
 
 
+def _has_column(db: Session, table: str, column: str) -> bool:
+    return bool(db.execute(text("""
+        SELECT COUNT(*) FROM information_schema.columns
+        WHERE table_schema = DATABASE() AND table_name = :table AND column_name = :column
+    """), {"table": table, "column": column}).scalar())
+
+
+def _has_day_off(db: Session) -> bool:
+    """False for a tenant without migration add_leave_day_off.sql."""
+    return _has_column(db, "leave_transactions", "day_off")
+
+
+def _has_periods(db: Session) -> bool:
+    """False for a tenant without migration create_leave_ledger_allocation.sql."""
+    return _has_column(db, "leave_ledger_allocation", "pay_period_id")
+
+
+def _get_day_off(db: Session, leave_transaction_id: int) -> str | None:
+    if not _has_day_off(db):
+        return None
+    return db.execute(text("SELECT day_off FROM leave_transactions WHERE leave_transaction_id = :id"),
+                      {"id": leave_transaction_id}).scalar()
+
+
+def _save_day_off(db: Session, leave_transaction_id: int, day_off) -> None:
+    if day_off and day_off not in DAYS_OF_WEEK:
+        raise HTTPException(status_code=400, detail="D/Off is not a day of the week")
+    if _has_day_off(db):
+        db.execute(text("UPDATE leave_transactions SET day_off = :day_off WHERE leave_transaction_id = :id"),
+                   {"day_off": day_off or None, "id": leave_transaction_id})
+
+
 def _next_leave_transaction_id(db: Session) -> int:
     row = db.execute(
         text("SELECT COALESCE(MAX(leave_transaction_id), 0) + 1 AS next_id FROM leave_transactions")
@@ -202,16 +271,18 @@ def leave_request_list(
         leave_type_id = request.query_params.get("leave_type_id")
         eb_no = request.query_params.get("eb_no")
         status_id = request.query_params.get("status_id")
+        pay_period_id = request.query_params.get("pay_period_id")
 
         page = int(request.query_params.get("page", 1))
         page_size = int(request.query_params.get("page_size", 20))
 
-        rows = db.execute(get_leave_request_list_query(), {
+        rows = db.execute(get_leave_request_list_query(_has_day_off(db), _has_periods(db)), {
             "branch_id": branch_id,
             "search": f"%{search}%" if search else None,
             "leave_type_id": int(leave_type_id) if leave_type_id else None,
             "eb_no": eb_no or None,
             "status_id": int(status_id) if status_id else None,
+            "pay_period_id": int(pay_period_id) if pay_period_id else None,
         }).fetchall()
 
         all_data = [dict(r._mapping) for r in rows]
@@ -244,6 +315,7 @@ def leave_request_by_id(
             raise HTTPException(status_code=404, detail="Leave request not found")
 
         header = dict(row._mapping)
+        header["day_off"] = _get_day_off(db, leave_transaction_id)
         status = int(header.get("status") or 0)
         can_act = status in PENDING_STATUSES
 
@@ -272,7 +344,7 @@ def leave_request_create(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Create a new leave request under the selected branch."""
+    """Create a leave under the selected branch. It is approved as it is saved, without a separate approval."""
     try:
         body = parse_json_body(request)
 
@@ -330,13 +402,18 @@ def leave_request_create(
             "non_working_days": non_working_days,
             "leave_purpose": leave_purpose,
             "remarks": body.get("remarks"),
-            "status": STATUS_PENDING_APPROVAL,
+            "status": STATUS_APPROVED,
             "updated_by": user_id,
             "updated_date_time": now,
         })
+        _save_day_off(db, new_id, body.get("day_off"))
         if is_balance_controlled(db, int(leave_type_id)):
+            refuse_locked_fortnight(db, int(branch_id), body.get("pay_period_id"))
             take_balance(db, new_id, int(branch_id), int(eb_id), int(leave_type_id), leave_from_date, leave_to_date,
-                         non_working_days, body.get("pay_period_id"))
+                         non_working_days, body.get("pay_period_id"),
+                         continue_leave=body.get("continue_leave") is True)
+            write_leave_days(db, new_id, int(branch_id), int(eb_id), date.fromisoformat(leave_from_date[:10]),
+                             date.fromisoformat(leave_to_date[:10]), non_working_days, body.get("day_off"))
         db.commit()
 
         return {
@@ -358,7 +435,7 @@ def leave_request_edit(
     db: Session = Depends(get_tenant_db),
     token_data: dict = Depends(get_current_user_with_refresh),
 ):
-    """Update an existing (not yet approved/rejected) leave request."""
+    """Update an existing (not yet approved/rejected/cancelled) leave request."""
     try:
         body = parse_json_body(request)
 
@@ -372,7 +449,7 @@ def leave_request_edit(
         if int(existing.status or 0) in LOCKED_STATUSES:
             raise HTTPException(
                 status_code=400,
-                detail="An approved or rejected leave request cannot be edited",
+                detail="An approved, rejected or cancelled leave request cannot be edited",
             )
 
         leave_from_date = body.get("leave_from_date")
@@ -404,10 +481,13 @@ def leave_request_edit(
             "updated_by": user_id,
             "updated_date_time": datetime.now(),
         })
+        _save_day_off(db, leave_transaction_id, body.get("day_off"))
         if is_balance_controlled(db, int(body.get("leave_type_id"))):
+            refuse_locked_fortnight(db, existing.branch_id, body.get("pay_period_id"))
             take_balance(db, leave_transaction_id, existing.branch_id, int(body.get("eb_id")),
                          int(body.get("leave_type_id")), leave_from_date, leave_to_date,
-                         int(body.get("non_working_days") or 0), body.get("pay_period_id"))
+                         int(body.get("non_working_days") or 0), body.get("pay_period_id"),
+                         continue_leave=body.get("continue_leave") is True)
         elif is_balance_controlled(db, existing.leave_type_id):
             release_balance(db, leave_transaction_id)
         db.commit()
@@ -447,9 +527,11 @@ def _set_status(
     if new_status == STATUS_APPROVED and is_balance_controlled(db, existing.leave_type_id):
         span = (existing.leave_from_date, existing.leave_to_date, existing.non_working_days)
         period = get_saved_fortnight(db, leave_transaction_id)
+        # the end of the leave was checked against its fortnight at entry, where it can be allowed to run on
         take_balance(db, leave_transaction_id, existing.branch_id, existing.eb_id, existing.leave_type_id, *span,
-                     period and period["pay_period_id"])
-        write_leave_days(db, leave_transaction_id, existing.branch_id, existing.eb_id, *span)
+                     period and period["pay_period_id"], continue_leave=True)
+        write_leave_days(db, leave_transaction_id, existing.branch_id, existing.eb_id, *span,
+                         _get_day_off(db, leave_transaction_id))
 
     db.execute(text("""
         UPDATE leave_transactions
@@ -545,6 +627,7 @@ def leave_ledger(
     ledgers: leaves already taken this month / year per leave type.
     entitlements: balance per leave year of each balance-controlled paid leave type (see leaveBalance.py), with an
     empty `years` when the employee has none left. periods: the fortnights such a leave can be entered in. exclude_id leaves out the request being edited.
+    department, last_working_date and holidays (one year back onwards) are of the employee.
     """
     try:
         branch_id = _require_branch_id(request)
@@ -554,7 +637,8 @@ def leave_ledger(
             {"emp_code": eb_no.strip(), "branch_id": branch_id},
         ).fetchone()
         if not worker:
-            return {"data": {"ledgers": [], "entitlements": [], "periods": []}}
+            return {"data": {"ledgers": [], "entitlements": [], "periods": [], "department": "",
+                             "last_working_date": None, "holidays": []}}
 
         rows = db.execute(get_leave_taken_query(), {
             "eb_id": int(worker.eb_id),
@@ -588,13 +672,79 @@ def leave_ledger(
             for t in controlled
         ]
 
+        info = db.execute(get_worker_leave_info_query(), {"eb_id": int(worker.eb_id)}).fetchone()
+        holidays = db.execute(get_worker_holidays_query(), {"eb_id": int(worker.eb_id)}).fetchall()
+
         return {
             "data": {
                 "ledgers": ledgers,
                 "entitlements": entitlements,
-                "periods": get_fortnights(db, branch_id) if controlled else [],
+                "periods": open_fortnights(db, branch_id) if controlled else [],
+                "department": info.department if info else "",
+                "last_working_date": info.last_working_date if info else None,
+                "holidays": [h.holiday_date for h in holidays],
             }
         }
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/leave_employees")
+def leave_employees(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Working employees of the selected branch, to choose the employee of a leave from."""
+    try:
+        rows = db.execute(text("""
+            SELECT o.eb_id, o.emp_code AS eb_no,
+                   CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
+                             NULLIF(TRIM(p.last_name), '')) AS worker_name
+            FROM hrms_ed_official_details o
+            JOIN hrms_ed_personal_details p ON p.eb_id = o.eb_id AND (p.active = 1 OR p.active IS NULL)
+            WHERE o.active = 1 AND o.branch_id = :branch_id AND p.status_id = 35 AND o.emp_code <> ''
+            ORDER BY o.emp_code
+        """), {"branch_id": _require_branch_id(request)}).fetchall()
+        return {"data": [dict(r._mapping) for r in rows]}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/leave_periods")
+def leave_periods(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Open pay fortnights for the Period of the leave entry: today's with the two before and after it, newest first."""
+    try:
+        return {"data": open_fortnights(db, _require_branch_id(request), around=date.today())}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.get("/leave_list_periods")
+def leave_list_periods(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Pay fortnights to filter the leave list: from the first one to the second after today's, newest first."""
+    try:
+        branch_id = _require_branch_id(request)
+        if not _has_periods(db):
+            return {"data": []}
+        return {"data": get_fortnights_around(db, branch_id, date.today(), from_start=True)}
     except HTTPException:
         raise
     except Exception as e:

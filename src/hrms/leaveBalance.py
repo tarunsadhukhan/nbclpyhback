@@ -4,7 +4,8 @@ Paid leave balance per leave year, as the legacy "STL Leave Entry" form keeps it
 leave_ledger_tran has the opening days of an employee per leave year and leave_ledger_allocation the days each
 leave takes from them. Balance = opening - taken by every leave that is not rejected or cancelled (legacy
 Func_GetSTLBalance); a pending request holds its days. A leave uses up the oldest year first and may run on into
-the next one. It is entered in a pay fortnight and has to end by the end of it; it may start, and end, earlier.
+the next one. It is entered in a pay fortnight and has to end by the end of it, unless it is entered as a continued
+leave; it may start, and end, earlier.
 
 Only a payable leave type with openings loaded is controlled; for any other type nothing here applies.
 """
@@ -14,6 +15,9 @@ from datetime import date, timedelta
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
+
+
+DAYS_OF_WEEK = ("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN")  # as date.weekday()
 
 
 def is_balance_controlled(db: Session, leave_type_id) -> bool:
@@ -79,7 +83,21 @@ def get_fortnights(db: Session, branch_id: int) -> list[dict]:
     """), {"branch_id": branch_id}).fetchall()]
 
 
-def check_fortnight(db: Session, branch_id: int, pay_period_id, to_date: date) -> None:
+def get_fortnights_around(db: Session, branch_id: int, day: date, count: int = 2, from_start=False) -> list[dict]:
+    """The branch's pay fortnight of `day` with the `count` fortnights before and after it, newest first.
+
+    from_start: with all fortnights before it.
+    """
+    rows = [dict(r._mapping) for r in db.execute(text("""
+        SELECT ID AS pay_period_id, name, FROM_DATE AS from_date, TO_DATE AS to_date
+        FROM pay_period WHERE branch_id = :branch_id AND code LIKE 'P%' ORDER BY TO_DATE
+    """), {"branch_id": branch_id}).fetchall()]
+    current = next((i for i, p in enumerate(rows) if p["to_date"] >= day), len(rows))
+    return rows[0 if from_start else max(current - count, 0):current + count + 1][::-1]
+
+
+def check_fortnight(db: Session, branch_id: int, pay_period_id, to_date: date | None) -> None:
+    """to_date None: the leave may run on after the fortnight."""
     if not pay_period_id:
         raise HTTPException(status_code=400, detail="Period is required for a paid leave")
     period = db.execute(text("""
@@ -88,7 +106,7 @@ def check_fortnight(db: Session, branch_id: int, pay_period_id, to_date: date) -
     """), {"id": pay_period_id, "branch_id": branch_id}).fetchone()
     if not period:
         raise HTTPException(status_code=400, detail="Period is not a pay fortnight of this branch")
-    if to_date > period.to_date:
+    if to_date and to_date > period.to_date:
         raise HTTPException(
             status_code=400,
             detail=f"To Date cannot be after {period.to_date:%d/%m/%Y}, the end of period {period.name}",
@@ -100,13 +118,16 @@ def release_balance(db: Session, leave_transaction_id: int) -> None:
 
 
 def take_balance(db: Session, leave_transaction_id: int, branch_id: int, eb_id: int, leave_type_id: int,
-                 from_date, to_date, non_working_days: int, pay_period_id) -> None:
-    """Validate a controlled leave and (re)write its days per leave year. The caller commits."""
+                 from_date, to_date, non_working_days: int, pay_period_id, *, continue_leave: bool = False) -> None:
+    """Validate a controlled leave and (re)write its days per leave year. The caller commits.
+
+    continue_leave: the leave may end after its fortnight (legacy "Allow Continue Leave").
+    """
     from_date, to_date = date.fromisoformat(str(from_date)[:10]), date.fromisoformat(str(to_date)[:10])
     days = (to_date - from_date).days + 1 - non_working_days
     if non_working_days < 0 or days <= 0:
         raise HTTPException(status_code=400, detail="No of Days Leave must be greater than 0")
-    check_fortnight(db, branch_id, pay_period_id, to_date)
+    check_fortnight(db, branch_id, pay_period_id, None if continue_leave else to_date)
 
     balances = get_year_balances(db, eb_id, leave_type_id, exclude_id=leave_transaction_id, lock=True)
     split = allocate_days(balances, days)
@@ -131,16 +152,17 @@ def take_balance(db: Session, leave_transaction_id: int, branch_id: int, eb_id: 
               "period": pay_period_id})
 
 
-def leave_dates(from_date: date, to_date: date, holidays: set, non_working_days: int) -> list[date]:
-    """Paid dates of a leave: the non working days come off its holidays first, then off its last days."""
+def leave_dates(from_date: date, to_date: date, holidays: set, non_working_days: int, day_off=None) -> list[date]:
+    """Paid dates of a leave: the non working days come off its days off (SUN..SAT) and holidays, then its last days."""
     dates = [from_date + timedelta(i) for i in range((to_date - from_date).days + 1)]
-    drop = ([d for d in dates if d in holidays] + [d for d in reversed(dates) if d not in holidays])[:non_working_days]
+    off = [d for d in dates if d in holidays or DAYS_OF_WEEK[d.weekday()] == day_off]
+    drop = (off + [d for d in reversed(dates) if d not in off])[:non_working_days]
     return [d for d in dates if d not in drop]
 
 
 def write_leave_days(db: Session, leave_transaction_id: int, branch_id: int, eb_id: int,
-                     from_date: date, to_date: date, non_working_days: int) -> None:
-    """Day rows of an approved paid leave; the wages process pays STL from these."""
+                     from_date: date, to_date: date, non_working_days: int, day_off=None) -> None:
+    """Day rows of an approved paid leave, read by the attendance reports."""
     holidays = {r.holiday_date for r in db.execute(text("""
         SELECT h.holiday_date FROM hrms_holiday_transactions t
         JOIN holiday_master h ON h.holiday_id = t.holiday_id AND h.status = 3
@@ -151,7 +173,7 @@ def write_leave_days(db: Session, leave_transaction_id: int, branch_id: int, eb_
         INSERT INTO leave_tran_details (lvd_tran_id, leave_date, ltran_id, company_id, is_active)
         VALUES (:lvd_tran_id, :leave_date, :ltran_id, :company_id, 1)
     """), [{"lvd_tran_id": next_id + i, "leave_date": d, "ltran_id": leave_transaction_id, "company_id": branch_id}
-           for i, d in enumerate(leave_dates(from_date, to_date, holidays, non_working_days))])
+           for i, d in enumerate(leave_dates(from_date, to_date, holidays, non_working_days, day_off))])
 
 
 def get_saved_allocation(db: Session, leave_transaction_id: int) -> list[dict]:

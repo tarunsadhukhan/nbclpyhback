@@ -94,14 +94,16 @@ def test_attendance_incentive_eligibility_excludes_leave_hours():
     assert "WHERE (x.wk_hrs + x.ns_hrs + x.fest_hrs) >= m.eligibility_hrs" in step
 
 
-def test_stl_is_paid_in_the_period_it_is_entered_in():
-    """Legacy pays a leave by its document's fortnight, also when its dates are earlier."""
+def test_stl_is_paid_in_the_period_it_is_processed_for():
+    """Legacy pays a leave from PayOSTL by its fortnight, whatever its dates or the fortnight it was entered in."""
     step = [st for st in _statements() if "'STL'" in st.split("FROM")[0]]
     assert len(step) == 1
-    by_period, by_date = " ".join(step[0].split()).split("UNION ALL")
-    assert "a.pay_period_id = @period_id" in by_period and "@from_date" not in by_period
-    # a leave with a period must not be paid a second time by its dates
-    assert "NOT EXISTS" in by_date and "a.pay_period_id IS NOT NULL" in by_date
+    sql = " ".join(step[0].split())
+    assert "FROM nbjcl.PayOSTL s" in sql and "s.FNEDate = @to_date" in sql and "SUM(s.LeaveDays)" in sql
+    assert "lt.status = '3'" in sql and "lt.branch_id = @branch_id" in sql
+    assert "UNION" not in sql and "@from_date" not in sql and "pay_period_id" not in sql
+    # a leave taken from two leave years has two allocation rows, but is paid once
+    assert "SELECT DISTINCT leave_transaction_id, COALESCE(legacy_doc_entry, leave_transaction_id) AS doc_no" in sql
 
 
 def test_stl_days_get_a_rate_and_an_amount_before_pf_gross():
