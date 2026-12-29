@@ -28,7 +28,7 @@ def test_days_from_live_tables_and_flat_layout():
         "paywages": [_Row(("STAFF", "9", "S", "STAFF MAN", 10000, 75, 0, 0)),
                      _Row(("MILL-WORKMEN", "1", "I", "WORKER", 1000.4, 8, 33, 0)),
                      _Row(("MILL-WORKMEN", "2", "J", "CAPPED", 500, 4, 0, 0))],
-        "daily_attendance": [("1", 10), ("2", 29)],
+        "AttendanceReport": [("1", 10), ("2", 29)],
         "PayWHoliday": [("1", d(14))],
         "hrms_holiday_transactions": [("1", d(14)), ("1", d(15))],  # the 14th is in both: counted once
         "leave_transactions": [("1", d(4), d(6)), ("2", d(1), d(3))],

@@ -10,7 +10,7 @@ the hrms tables utf8mb4_0900_ai_ci) and lets attendance be read one fortnight at
     PayJOLeave (LeaveDays)      the nbjcl PayJOLeave copy + the leave_transactions it lacks (one leave_tran_details
                                 row per leave day)
     PaySTL_Temp                 not in nbjcl (legacy rows end 30/04/2022): counted as 0
-    ATTEN / AttendanceReport    vw_qm_atten / vw_qm_attendance_report, one fortnight per statement
+    ATTEN / AttendanceReport    read one fortnight per statement
     PayM_AdjHR, PayWagesOT      PayM_AdjHR, paywagesot (keyed by eb_id here)
     PayMAtten, PayOSTL,         the nbjcl copies of the same name
     PayJOLeave (doc header)
@@ -141,7 +141,7 @@ def _atten_ratio(db, f: date, t: date, duty_ot_only: bool) -> dict:
     for a, b in _fortnights(f, t):
         for code, v in _rows(db, f"""
                 SELECT a.emp_code, SUM(a.Work_HR / NULLIF(a.Shift_HR, 0))
-                FROM vw_qm_atten a
+                FROM ATTEN a
                 WHERE a.WDate >= :a AND a.WDate <= :b AND a.Work_HR > 0 {where}
                 GROUP BY a.emp_code""", {"a": a, "b": b}):
             out[code] += _d(v)
@@ -167,7 +167,7 @@ def _last_work_date(db, codes: set, f: date, t: date) -> dict:
     def probe(a: date, b: date, want: list):
         for i in range(0, len(want), 2000):
             for code, d in _rows(db, """
-                    SELECT a.emp_code, MAX(a.WDate) FROM vw_qm_atten a
+                    SELECT a.emp_code, MAX(a.WDate) FROM ATTEN a
                     WHERE a.WDate >= :a AND a.WDate <= :b AND a.emp_code IN :codes
                     GROUP BY a.emp_code""", {"a": a, "b": b, "codes": want[i:i + 2000]}, ("codes",)):
                 if d and (code not in out or d > out[code]):
@@ -363,7 +363,7 @@ def _esic_2(db, values):
     for a, b in _fortnights(f, t):
         for code, n in _rows(db, """
                 SELECT ECode, SUM(CASE WHEN hr > 4 THEN 1 ELSE 0 END) FROM (
-                    SELECT r.WDate, r.ECode, SUM(r.Work_HR) AS hr FROM vw_qm_attendance_report r
+                    SELECT r.WDate, r.ECode, SUM(r.Work_HR) AS hr FROM AttendanceReport r
                     WHERE r.WDate >= :a AND r.WDate <= :b AND r.work_type IN ('DUTY', 'OT')
                     GROUP BY r.WDate, r.ECode) x
                 GROUP BY ECode""", {"a": a, "b": b}):
@@ -438,7 +438,7 @@ def _stl_eligibility(db, values):
             for code, name, grade, mth, hc in _rows(db, """
                     SELECT r.ECode, r.EName, r.Grade, MONTH(r.WDate),
                            SUM(CASE WHEN r.Work_HR > 0 THEN r.HeadCount ELSE 0 END)
-                    FROM vw_qm_attendance_report r
+                    FROM AttendanceReport r
                     WHERE r.WDate >= :a AND r.WDate <= :b AND r.work_type = 'DUTY'
                     GROUP BY r.ECode, r.EName, r.Grade, MONTH(r.WDate)""", {"a": ca, "b": cb}):
                 names.setdefault(code, name)

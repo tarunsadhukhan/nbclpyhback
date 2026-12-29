@@ -208,6 +208,10 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
             assert float(r.Night_HR) == pytest.approx(night, abs=0.0051)
             assert float(r.HeadCount) == pytest.approx((work + float(r.Night_HR)) / 8, abs=0.0006)
         assert any(r.mch1_code != "-1" for r in atten)
+        bad = db.execute(text("""SELECT COUNT(*) FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
+            WHERE a.WDate = :d AND da.entry_time IS NOT NULL
+              AND (a.date_time <> CAST(da.entry_time AS CHAR) OR a.WTime <> CAST(TIME(da.entry_time) AS CHAR))"""), {"d": d})
+        assert bad.scalar() == 0
 
         # a second run starts from the entered DUTY again and ends the same
         again = ap.atten_process_bulk(db, 87, d, d, 1)

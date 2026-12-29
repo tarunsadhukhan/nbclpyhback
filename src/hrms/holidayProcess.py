@@ -3,9 +3,9 @@ Holiday Process / Entry (hrms_holiday_transactions) — legacy Smart Eye
 FrmHolidayProcess + SP_HolidayProcessing.
 
 As in legacy, a wages (P) period is picked and its holidays listed; Process
-makes the holiday's eligible employees. Attendance is read straight from the
-approved daily_attendance (legacy AttendanceReport) — not pay_attendance, which
-only the Wages Process fills. An employee is eligible (SP_HolidayProcessing) when:
+makes the holiday's eligible employees. Attendance is read from ATTEN
+(legacy AttendanceReport) for NBJCL, from the approved daily_attendance for the other
+mills — not pay_attendance, which only the Wages Process fills. An employee is eligible (SP_HolidayProcessing) when:
   * they have approved duty (attendance_type R) inside the wages period,
   * their duty hours (net working + night allowance, legacy Work_HR + Night_HR)
     reach MIN_DUTY_HOURS on the previous date (PDate) AND on the next date (NDate)
@@ -28,7 +28,7 @@ The rest day is hrms_ed_official_details.off_day (1=Sun..7=Sat, legacy RestDay).
 ponytail: skipped SP rule — PayWHolidayEligShift shift-hours rule (no table here).
 """
 
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
@@ -38,6 +38,7 @@ from src.authorization.utils import get_current_user_with_refresh
 from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
 from src.hrms.canteenDetails import get_canteen_employees_query
+from src.hrms.nbjclAtten import ATTEN_DA, BRANCH_ID as NBJCL, require_processed
 
 router = APIRouter()
 
@@ -51,9 +52,18 @@ LOOKBACK_DAYS = 10
 DUTY_WHERE = """d.branch_id = :branch_id AND d.is_active = 1 AND d.attendance_type = 'R'
     AND CAST(d.status_id AS UNSIGNED) = 3"""
 # Legacy Work_HR + Night_HR: net hours, plus half an hour per 7.5 night-shift hours (as the Wages Process).
-DUTY_HOURS = """SUM(GREATEST(IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), 0)
+WEB_DUTY_HOURS = """SUM(GREATEST(IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), 0)
     + IF(sp.spell_code IN ('C', 'C2', 'G3'),
          0.5 * GREATEST(IFNULL(d.working_hours, 0) - IFNULL(d.idle_hours, 0), 0) / 7.5, 0))"""
+
+# The same from ATTEN, which holds the night hours.
+ATTEN_DUTY_HOURS = "SUM(GREATEST(d.working_hours - d.idle_hours, 0) + d.night_hours)"
+
+
+def _attendance_source(branch_id: int) -> tuple[str, str]:
+    """(table, duty hours expression): NBJCL reads ATTEN as legacy, the other mills daily_attendance."""
+    return (ATTEN_DA, ATTEN_DUTY_HOURS) if branch_id == NBJCL else ("daily_attendance", WEB_DUTY_HOURS)
+
 
 HOLIDAY_SQL = text("""
     SELECT holiday_id, holiday_date, holiday FROM holiday_master
@@ -115,10 +125,10 @@ def _wages_period(db: Session, body: dict, branch_id: int, holiday_date: date):
 
 
 def _duty_heads(db: Session, branch_id: int, holiday_date: date) -> dict:
-    rows = db.execute(text("""
+    rows = db.execute(text(f"""
         SELECT d.attendance_date, COUNT(DISTINCT d.eb_id) AS heads
-        FROM daily_attendance d
-        WHERE """ + DUTY_WHERE + """
+        FROM {_attendance_source(branch_id)[0]} d
+        WHERE {DUTY_WHERE}
           AND d.attendance_date BETWEEN DATE_SUB(:holiday_date, INTERVAL :lookback DAY)
                                     AND DATE_SUB(:holiday_date, INTERVAL 1 DAY)
         GROUP BY d.attendance_date
@@ -255,6 +265,8 @@ def holiday_process(
         period = _wages_period(db, body, branch_id, h.holiday_date)
         attendance_date = _date(body, "attendance_date")
         if attendance_date is None:
+            if branch_id == NBJCL:  # an unprocessed date must not be passed over for an earlier one
+                require_processed(db, h.holiday_date - timedelta(days=LOOKBACK_DAYS), h.holiday_date - timedelta(days=1))
             attendance_date = pick_attendance_date(_duty_heads(db, branch_id, h.holiday_date))
             if attendance_date is None:
                 raise HTTPException(
@@ -265,6 +277,11 @@ def holiday_process(
         next_date = _date(body, "next_date") or attendance_date
         if h.holiday_date in (attendance_date, next_date):
             raise HTTPException(status_code=400, detail="Attendance date can't be the holiday itself")
+
+        source, duty_hours = _attendance_source(branch_id)
+        if branch_id == NBJCL:
+            for d in {attendance_date, next_date}:  # and the day used instead for a rest day
+                require_processed(db, d - timedelta(days=1), d + timedelta(days=1))
 
         params = {
             "branch_id": branch_id, "holiday_id": holiday_id, "holiday_date": h.holiday_date,
@@ -282,20 +299,20 @@ def holiday_process(
         # shift = the day used instead when that date is the employee's rest day.
         def day_hours(day: str, shift: int) -> str:
             return f"""
-            SELECT d.eb_id FROM daily_attendance d LEFT JOIN spell_mst sp ON sp.spell_id = d.spell_id
+            SELECT d.eb_id FROM {source} d LEFT JOIN spell_mst sp ON sp.spell_id = d.spell_id
             WHERE {DUTY_WHERE}
               AND d.attendance_date IN (:{day}, DATE_ADD(:{day}, INTERVAL {shift} DAY))
               AND d.attendance_date = IF(
                   EXISTS (SELECT 1 FROM hrms_ed_official_details r
                           WHERE r.eb_id = d.eb_id AND r.active = 1 AND r.off_day = DAYOFWEEK(:{day})),
                   DATE_ADD(:{day}, INTERVAL {shift} DAY), :{day})
-            GROUP BY d.eb_id HAVING {DUTY_HOURS} >= :min_hours"""
+            GROUP BY d.eb_id HAVING {duty_hours} >= :min_hours"""
         result = db.execute(text(f"""
             INSERT INTO hrms_holiday_transactions
                 (holiday_id, eb_id, holiday_hours, eligibility_date, branch_id, updated_by, manual)
             SELECT :holiday_id, c.eb_id, :holiday_hours, :holiday_date, :branch_id, :updated_by, 0
             -- rule 1: approved duty inside the wages period
-            FROM (SELECT DISTINCT d.eb_id FROM daily_attendance d
+            FROM (SELECT DISTINCT d.eb_id FROM {source} d
                   WHERE {DUTY_WHERE} AND d.attendance_date BETWEEN :from_date AND :to_date) c
             -- rule 3: >= 8 duty hours on the previous date (PDate)
             JOIN ({day_hours("attendance_date", -1)}) prev ON prev.eb_id = c.eb_id

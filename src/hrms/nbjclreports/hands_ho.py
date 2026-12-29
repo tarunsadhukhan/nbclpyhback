@@ -11,7 +11,7 @@
   det  every attendance row of the date, legacy AttendanceReport columns.
   ocp  per department, hands per occupation x category, as =hours/8.
 
-Hands = (working - idle hours) / 8 of the approved attendance of the date (daily_attendance); work type
+Hands = (working - idle hours) / 8 of the ATTEN rows of the date (filled by the Attendance Process); work type
 Duty = attendance types R and O, VCH = anything else (C = voucher). A worked department that is on no
 row of the workbook gets a row of its own above Total Mill Hands, so no hands are lost; a category that
 fits no column gets a column of its own. The typed figures are saved per branch and date
@@ -26,6 +26,7 @@ from openpyxl import Workbook
 from openpyxl.utils import get_column_letter
 from sqlalchemy.sql import text
 
+from src.hrms.nbjclAtten import ATTEN_DA
 from src.hrms.winsomereports.hands_ho import (BOLD, CENTER, N, WORK_TYPES, XLSX, _box, _company, _f, _sheet_det,
                                               _sheet_ocp, _wt, load_inputs, save_inputs)
 
@@ -74,15 +75,10 @@ def col_of(egroup: str) -> str:
 
 
 def _rows(db, b, t) -> list[dict]:
-    """Approved attendance of the date with work hours, in the det sheet's shape."""
-    mech = {r.daily_atten_id: (r.codes or "").split(",") for r in db.execute(text("""
-        SELECT e.daily_atten_id, GROUP_CONCAT(DISTINCT m.mech_code ORDER BY m.mech_code) AS codes
-        FROM daily_ebmc_attendance e JOIN machine_mst m ON m.machine_id = e.mc_id
-        WHERE e.branch_id = :b AND e.attendace_date = :t AND e.is_active = 1
-        GROUP BY e.daily_atten_id"""), {"b": b, "t": t})}
+    """ATTEN rows of the date with work hours, in the det sheet's shape."""
     out = []
-    for r in db.execute(text("""
-        SELECT da.daily_atten_id, da.attendance_date AS wdate, IFNULL(sp.spell_code, '') AS wshift,
+    for r in db.execute(text(f"""
+        SELECT da.mech_codes, da.attendance_date AS wdate, IFNULL(sp.spell_code, '') AS wshift,
                IFNULL(sh.shift_name, '') AS main_shift, IFNULL(DATE_FORMAT(da.entry_time, '%H:%i'), '') AS wtime,
                o.emp_code AS ecode,
                IFNULL(CONCAT_WS(' ', NULLIF(TRIM(p.first_name), ''), NULLIF(TRIM(p.middle_name), ''),
@@ -93,8 +89,8 @@ def _rows(db, b, t) -> list[dict]:
                CASE da.attendance_type WHEN 'R' THEN 'DUTY' WHEN 'O' THEN 'OT' WHEN 'C' THEN 'VOUCHER'
                     ELSE UPPER(IFNULL(da.attendance_type, '')) END AS work_type,
                IFNULL(da.idle_hours, 0) AS gp_hr,
-               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr, IFNULL(us.name, '') AS userid
-        FROM daily_attendance da
+               IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0) AS work_hr, IFNULL(us.name, IFNULL(da.created_by, '')) AS userid
+        FROM {ATTEN_DA} da
         JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
         LEFT JOIN hrms_ed_personal_details p ON p.eb_id = da.eb_id
         LEFT JOIN category_mst cm ON cm.cata_id = o.catagory_id
@@ -111,7 +107,7 @@ def _rows(db, b, t) -> list[dict]:
         m["work_hr"], m["gp_hr"] = float(m["work_hr"] or 0), float(m["gp_hr"] or 0)
         if m["work_hr"] <= 0:
             continue
-        codes = mech.get(m["daily_atten_id"], [""])
+        codes = (m.pop("mech_codes") or "").split(",")
         m["mch1"], m["mch2"] = codes[0], (codes[1] if len(codes) > 1 else "")
         m["grade"], m["hands"] = "MILL-WORKMEN", m["work_hr"] / 8.0
         m["ename"] = (m["ename"] or "").strip()
