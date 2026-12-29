@@ -5,8 +5,8 @@ menu Reports > "Attendance Process" (ProcessFrm -> EXEC Attn_Process WDate, WShi
 
 Works directly on the approved web attendance `daily_attendance` (user, 2026-12-22): the legacy rules update
 attendance_type (R = DUTY -> O = OT) and idle_hours (gate pass) of the rows, and each change is written into
-`remarks`, e.g. "[Attendance Process: DUTY to OT - Holiday]". No row is added or deleted, and the legacy ATTEN
-table is not written any more. The Winsome wages process and the reports read the same rows.
+`remarks`, e.g. "[Attendance Process: DUTY to OT - Holiday]". No row is added or deleted, and Winsome's legacy
+ATTEN table is not written any more. The Winsome wages process and the reports read the same rows.
 
 Running it again is safe: the change a remark records is undone first, then the rules are applied afresh, so a
 corrected holiday / leave / shift takes effect. A value someone edited after the process is kept as entered.
@@ -17,6 +17,10 @@ read 2026-12-22), whose only work-type rule is: second shift of the day DUTY -> 
 Its C-shift step (Work_HR = ShiftHrs 8 - gate pass) is NOT applied: the final legacy rows are corrected to 7.5
 hours outside the procedure, so it would overpay nights. Hours stay as entered. Night_HR has no column in
 daily_attendance; the wages process and the reports work it out.
+
+NBJCL's process (single and BULK) also rebuilds the tenant's ATTEN table as the legacy procedure does (user,
+2026-12-29), see rebuild_atten_nbjcl: there the C-shift hours, Night_HR and HeadCount do follow legacy. Wages and
+reports still read daily_attendance; ATTEN is read only for dates before the web cut-over (2026-07-01).
 
 Only DUTY rows are changed; vouchers and other types stay as entered. Of several rows of one worker in the
 same date + shift only the latest counts, as in legacy. Masters are the legacy ones mirrored into the tenant
@@ -283,7 +287,10 @@ def attn_process(db: Session, branch_id: int, wdate: date, wshift: str, user_id:
     by_day, m, before = _load(db, branch_id, wdate, wdate)
     rules = apply_rules_nbjcl if _is_nbjcl(branch_id) else apply_rules
     rows = len(rules(by_day, wdate, _k(wshift), m))
-    return {"rows": rows, "changed": _save(db, by_day, before, user_id)}
+    done = {"rows": rows, "changed": _save(db, by_day, before, user_id)}
+    if _is_nbjcl(branch_id):
+        done["atten"] = rebuild_atten_nbjcl(db, branch_id, wdate, wdate, _k(wshift))
+    return done
 
 
 def atten_process_bulk(db: Session, branch_id: int, from_d: date, to_d: date, user_id: int) -> dict:
@@ -292,8 +299,112 @@ def atten_process_bulk(db: Session, branch_id: int, from_d: date, to_d: date, us
     rules = apply_rules_nbjcl if _is_nbjcl(branch_id) else apply_rules
     shifts = [{"wdate": d.isoformat(), "wshift": s, "rows": len(rules(by_day, d, s, m))}
               for d in sorted(by_day) if d >= from_d for s in sorted({r.shift for r in by_day[d]})]
-    return {"shifts": shifts, "rows": sum(x["rows"] for x in shifts),
+    done = {"shifts": shifts, "rows": sum(x["rows"] for x in shifts),
             "changed": _save(db, by_day, before, user_id)}
+    if _is_nbjcl(branch_id):
+        done["atten"] = rebuild_atten_nbjcl(db, branch_id, from_d, to_d)
+    return done
+
+
+# Legacy raw ATTENDANCE of the dates, from the approved web rows (columns as vw_qm_atten): the latest row per worker,
+# date and shift. A VOUCHER the process itself made goes back to DUTY: legacy starts from the raw entry every time.
+_RAW_ATTEN = """
+    CREATE TEMPORARY TABLE _raw_atten (KEY (WDate, WShift)) AS
+    SELECT x.* FROM (
+        SELECT da.daily_atten_id AS ID, o.emp_code, da.attendance_date AS WDate, sp.spell_code AS WShift,
+               da.entry_time, IFNULL(d.dept_code, '') AS dept_code, IFNULL(g.occu_code, '') AS ocp_code,
+               CASE WHEN da.attendance_type = 'R' THEN 'DUTY' WHEN da.attendance_type = 'O' THEN 'OT'
+                    WHEN da.attendance_type = 'C' AND da.remarks LIKE '%[Attendance Process: %DUTY to VOUCHER%'
+                    THEN 'DUTY'
+                    WHEN da.attendance_type = 'C' THEN 'VOUCHER' ELSE IFNULL(da.attendance_type, '') END AS work_type,
+               IFNULL(CAST(da.created_by AS CHAR), '') AS userid, IF(da.attendance_source = 'M', 'Y', 'N') AS IsManual,
+               IFNULL(da.spell_hours, 0) AS Shift_HR, IFNULL(da.idle_hours, 0) AS GatePass_HR,
+               GREATEST(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0), 0) AS Work_HR,
+               da.created_date_time, IFNULL(CAST(da.updated_by AS CHAR), '') AS UpdatedBy,
+               ROW_NUMBER() OVER (PARTITION BY o.emp_code, da.attendance_date, sp.spell_code
+                                  ORDER BY da.daily_atten_id DESC) AS rn
+        FROM daily_attendance da
+        JOIN hrms_ed_official_details o ON o.eb_id = da.eb_id AND o.active = 1
+        JOIN spell_mst sp ON sp.spell_id = da.spell_id
+        LEFT JOIN sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
+        LEFT JOIN dept_mst d ON d.dept_id = sd.dept_id
+        LEFT JOIN designation_mst g ON g.designation_id = da.worked_designation_id
+        WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND da.is_active = 1
+          AND CAST(da.status_id AS UNSIGNED) = 3 AND (:s IS NULL OR sp.spell_code = :s)) x
+    WHERE x.rn = 1"""
+
+_INSERT_ATTEN = """
+    INSERT INTO ATTEN (ID, entry_id, date_time, shift_id, emp_code, dept_code, ocp_code, mch1_code, mch2_code,
+        Job1_code, Job2_code, work_type, userid, WUnit, WDate, WTime, WShift, IsManual, Shift_HR, GatePass_HR,
+        Work_HR, Night_HR, FBasic_Amt, VBasic_Amt, DA_Amt, NS_Amt, OT_Amt, BeamChange_Amt, Incentive_Amt, MiscEarn,
+        Oil_Amt, HRA_Amt, HeadCount, Reason, AuthorisedBy, Remarks, CreatedDate, UpdatedDate, PCName, UpdatedBy,
+        UpdatedPCName)
+    SELECT r.ID, CAST(r.ID AS CHAR), IFNULL(DATE_FORMAT(r.entry_time, '%Y-%m-%d %H:%i:%s'), ''), r.WShift,
+           r.emp_code, r.dept_code, r.ocp_code, IFNULL(SUBSTRING_INDEX(m.codes, ',', 1), '-1'),
+           IF(m.codes LIKE '%,%', SUBSTRING_INDEX(SUBSTRING_INDEX(m.codes, ',', 2), ',', -1), '-1'), '-1', '-1',
+           r.work_type, r.userid, '01', r.WDate, IFNULL(DATE_FORMAT(r.entry_time, '%H:%i:%s'), ''), r.WShift,
+           r.IsManual, r.Shift_HR, r.GatePass_HR, r.Work_HR, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, '', '', '',
+           r.created_date_time, '1900-01-01', '', r.UpdatedBy, ''
+    FROM _raw_atten r
+    LEFT JOIN (SELECT e.daily_atten_id, GROUP_CONCAT(mm.mech_code ORDER BY mm.mech_code) AS codes
+               FROM daily_ebmc_attendance e JOIN machine_mst mm ON mm.machine_id = e.mc_id
+               -- dates come from the parent: attendace_date is NULL on most machine rows since October 2026
+               JOIN daily_attendance da ON da.daily_atten_id = e.daily_atten_id
+               WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND e.is_active = 1
+               GROUP BY e.daily_atten_id) m ON m.daily_atten_id = r.ID"""
+
+# Attn_Process's hour rules in its order; each runs on the processed dates only
+_ATTEN_HOURS = (
+    # every web date is after the procedure's 01/02/2026 switch from a fixed 7.5 to the shift's own hours
+    """Shift_HR = (SELECT s.ShiftHrs FROM Shift s WHERE s.SHIFTID = 'C' LIMIT 1)
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
+    """Work_HR = Shift_HR - GatePass_HR, Night_HR = 0.066667 * (Shift_HR - GatePass_HR)
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
+    """Night_HR = 0.0625 * Work_HR
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code IN ('16', '17') AND WShift = 'C'""",
+    """Night_HR = 0.0625 * Work_HR
+       WHERE work_type = 'DUTY' AND WShift = 'G3' AND ocp_code IN ('1617', '1618', '1702', '1703', '1705')""",
+    "Night_HR = 0 WHERE work_type IN ('DUTY', 'OT') AND WShift = 'C' AND Work_HR < 5",
+)
+
+
+def rebuild_atten_nbjcl(db: Session, branch_id: int, from_d: date, to_d: date, wshift: str | None = None) -> dict:
+    """NBJCL's ATTEN_PROCESS_BULK (or, with wshift, Attn_Process) on the tenant's ATTEN: for each (date, shift) that has approved attendance delete
+    the ATTEN rows, insert them again and apply Attn_Process's rules. Other dates / shifts are left alone. Set based:
+    the procedure's shift-by-shift loop ends in the same rows. Caller commits.
+    Unlike Attn_Process, a shift without approved attendance is not emptied: that would wipe the copied legacy
+    history of dates the web has no attendance for.
+
+    ponytail: not ported — Attn_Process also adds workers registered in the Android app (EMPImage, not in the
+    tenant) to PayOEMP as OUTSIDER. The '(NONE)' machine lookup has no such rows in NBJCL's OMCH / OJOB."""
+    k = {"b": branch_id, "f": from_d, "t": to_d, "s": wshift}
+    db.execute(text("DROP TEMPORARY TABLE IF EXISTS _raw_atten"))
+    db.execute(text(_RAW_ATTEN), k)
+    days = [r[0] for r in db.execute(text("SELECT DISTINCT WDate FROM _raw_atten"))]
+    if not days:
+        return {"deleted": 0, "inserted": 0}
+
+    def run(sql: str, **binds):
+        stmt = text(sql)
+        for name in ("days", *binds):
+            stmt = stmt.bindparams(bindparam(name, expanding=True))
+        return db.execute(stmt, {"days": days, **binds}).rowcount
+
+    processed = "JOIN (SELECT DISTINCT WDate, WShift FROM _raw_atten) p ON p.WDate = a.WDate AND p.WShift = a.WShift"
+    deleted = run(f"DELETE a FROM ATTEN a {processed} WHERE a.WDate IN :days")
+    inserted = db.execute(text(_INSERT_ATTEN), k).rowcount
+    for rule in _ATTEN_HOURS:
+        run(f"UPDATE ATTEN SET {rule} AND WDate IN :days")
+    run(f"UPDATE ATTEN a {processed} SET a.HeadCount = (a.Work_HR + a.Night_HR) / 8 WHERE a.WDate IN :days")
+    for targets, sources in _SECOND_SHIFT_NBJCL:
+        run("""UPDATE ATTEN a
+               JOIN (SELECT DISTINCT WDate, emp_code FROM ATTEN
+                     WHERE WDate IN :days AND work_type = 'DUTY' AND WShift IN :src) s
+                 ON s.WDate = a.WDate AND s.emp_code = a.emp_code
+               SET a.work_type = 'VOUCHER'
+               WHERE a.WDate IN :days AND a.work_type = 'DUTY' AND a.WShift IN :tgt""", src=sources, tgt=targets)
+    db.execute(text("DROP TEMPORARY TABLE IF EXISTS _raw_atten"))
+    return {"deleted": deleted, "inserted": inserted}
 
 
 def _date(v, name: str) -> date:

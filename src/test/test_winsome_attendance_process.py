@@ -177,3 +177,63 @@ def test_live_process_updates_daily_attendance_and_repeats():
     finally:
         db.rollback()
         db.close()
+
+
+def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
+    """NBJCL's bulk run fills ATTEN as the legacy procedure; rolled back."""
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.sql import text
+
+    from src.config.db import get_tenant_engine
+    d = date(2026, 12, 23)
+    try:
+        db = sessionmaker(bind=get_tenant_engine("nbjcl"))()
+        db.execute(text("SELECT 1 FROM ATTEN LIMIT 1"))
+    except Exception as e:  # no DB access here
+        pytest.skip(f"nbjcl DB not reachable: {e}")
+    try:
+        # a second duty of the day (raw row, DUTY) must land in ATTEN as VOUCHER with its night hours kept
+        src = db.execute(text("""SELECT da.daily_atten_id FROM daily_attendance da JOIN spell_mst s USING (spell_id)
+            WHERE da.branch_id = 87 AND da.attendance_date = :d AND da.is_active = 1 AND da.status_id = '3'
+              AND da.attendance_type = 'R' AND s.spell_code = 'A' AND da.idle_hours = 0 LIMIT 1"""), {"d": d}).scalar()
+        if not src:
+            pytest.skip("no web attendance on the test day")
+        for code in ("G1", "C"):
+            db.execute(text("""INSERT INTO daily_attendance (attendance_date, attendance_type, branch_id, eb_id,
+                    created_date_time, idle_hours, is_active, spell_hours, status_id, worked_department_id,
+                    worked_designation_id, working_hours, spell_id)
+                SELECT attendance_date, 'R', branch_id, eb_id, NOW(), 0, 1, 8, '3', worked_department_id,
+                       worked_designation_id, 8, (SELECT MIN(spell_id) FROM spell_mst WHERE spell_code = :s)
+                FROM daily_attendance WHERE daily_atten_id = :i"""), {"i": src, "s": code})
+        first = ap.atten_process_bulk(db, 87, d, d, 1)
+        rows = text("""SELECT emp_code, WShift, work_type, Shift_HR, Work_HR, Night_HR, HeadCount, mch1_code, mch2_code
+                       FROM ATTEN WHERE WDate = :d ORDER BY emp_code, WShift""")
+        atten = db.execute(rows, {"d": d}).fetchall()
+        assert first["atten"]["inserted"] == len(atten) == first["rows"] > 0
+        ecode = db.execute(text("""SELECT o.emp_code FROM daily_attendance da JOIN hrms_ed_official_details o
+            ON o.eb_id = da.eb_id AND o.active = 1 WHERE da.daily_atten_id = :i"""), {"i": src}).scalar()
+        mine = {r.WShift: r for r in atten if r.emp_code == ecode}
+        assert (mine["G1"].work_type, mine["C"].work_type) == ("DUTY", "VOUCHER")
+        assert float(mine["C"].Shift_HR) == float(mine["C"].Work_HR) == 8
+        assert float(mine["C"].Night_HR) in (0.5, 0.53)
+        assert any(r.mch1_code != "-1" for r in atten)
+
+        # the daily rows now say VOUCHER; a second run starts from the raw DUTY again and ends the same
+        again = ap.atten_process_bulk(db, 87, d, d, 1)
+        assert again["changed"] == 0
+        assert again["atten"] == {"deleted": len(atten), "inserted": len(atten)}
+        assert db.execute(rows, {"d": d}).fetchall() == atten
+
+        # the single process replaces its own shift only and ends in the same rows
+        n_c = sum(r.WShift == "C" for r in atten)
+        db.execute(text("UPDATE ATTEN SET Reason = 'keep' WHERE WDate = :d"), {"d": d})
+        assert ap.attn_process(db, 87, d, "C", 1)["atten"] == {"deleted": n_c, "inserted": n_c}
+        assert db.execute(rows, {"d": d}).fetchall() == atten
+        kept = db.execute(text("SELECT COUNT(*) FROM ATTEN WHERE WDate = :d AND Reason = 'keep'"), {"d": d}).scalar()
+        assert kept == len(atten) - n_c
+
+        # a shift without web attendance is left alone (dates that only exist as copied legacy history)
+        assert ap.attn_process(db, 87, date(2026, 6, 15), "C", 1)["atten"] == {"deleted": 0, "inserted": 0}
+    finally:
+        db.rollback()
+        db.close()
