@@ -19,8 +19,9 @@ hours outside the procedure, so it would overpay nights. Hours stay as entered. 
 daily_attendance; the wages process and the reports work it out.
 
 NBJCL's process (single and BULK) also rebuilds the tenant's ATTEN table as the legacy procedure does (user,
-2026-12-29), see rebuild_atten_nbjcl: there the C-shift hours, Night_HR and HeadCount do follow legacy. Wages and
-reports still read daily_attendance; ATTEN is read only for dates before the web cut-over (2026-07-01).
+2026-12-29), see rebuild_atten_nbjcl: there Night_HR and HeadCount are filled, and a full C shift outside depts
+16 / 17 counts 7.5 hours. Wages and reports still read daily_attendance; ATTEN is read only for dates before the
+web cut-over (2026-07-01).
 
 Only DUTY rows are changed; vouchers and other types stay as entered. Of several rows of one worker in the
 same date + shift only the latest counts, as in legacy. Masters are the legacy ones mirrored into the tenant
@@ -353,12 +354,16 @@ _INSERT_ATTEN = """
                WHERE da.branch_id = :b AND da.attendance_date BETWEEN :f AND :t AND e.is_active = 1
                GROUP BY e.daily_atten_id) m ON m.daily_atten_id = r.ID"""
 
-# Attn_Process's hour rules in its order; each runs on the processed dates only
+# Attn_Process's hour rules in its order (C-shift Work_HR as the user set it); each runs on the processed dates only
 _ATTEN_HOURS = (
     # every web date is after the procedure's 01/02/2026 switch from a fixed 7.5 to the shift's own hours
     """Shift_HR = (SELECT s.ShiftHrs FROM Shift s WHERE s.SHIFTID = 'C' LIMIT 1)
        WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
-    """Work_HR = Shift_HR - GatePass_HR, Night_HR = 0.066667 * (Shift_HR - GatePass_HR)
+    # differs from the procedure (user, 2026-12-29): Work_HR stays the entered working - idle hours instead of
+    # Shift_HR - GatePass_HR, and a full 8 counts as 7.5
+    """Work_HR = 7.5
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C' AND Work_HR = 8""",
+    """Night_HR = 0.066667 * Work_HR
        WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
     """Night_HR = 0.0625 * Work_HR
        WHERE work_type IN ('DUTY', 'OT') AND dept_code IN ('16', '17') AND WShift = 'C'""",
