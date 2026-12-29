@@ -228,3 +228,47 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
     finally:
         db.rollback()
         db.close()
+
+
+def test_live_nbjcl_second_duty_rules():
+    """Each second-duty pair of the legacy Attn_Process, on made-up days of real workers; rolled back."""
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.sql import text
+
+    from src.config.db import get_tenant_engine
+    d = date(2026, 12, 23)
+    # shifts worked on DUTY -> those that become VOUCHER in ATTEN
+    cases = [("A1 B1 B2", "B1 B2"), ("A1 G2", "G2"), ("G1 G2", "G2"), ("A1 C", "C"), ("A2 C", "C"), ("B1 C", "C"),
+             ("B2 C", "C"), ("G1 C", "C"), ("G2 C", "C"), ("A1 B1 G1 G2 C", "B1 G2 C"),
+             ("A2 B1", ""), ("G1 B1", ""), ("A B", ""), ("A C", ""), ("B C", "")]
+    try:
+        db = sessionmaker(bind=get_tenant_engine("nbjcl"))()
+        db.execute(text("SELECT 1 FROM ATTEN LIMIT 1"))
+    except Exception as e:  # no DB access here
+        pytest.skip(f"nbjcl DB not reachable: {e}")
+    try:
+        spells = dict(db.execute(text("SELECT spell_code, MIN(spell_id) FROM spell_mst GROUP BY spell_code")).fetchall())
+        workers = db.execute(text("""SELECT o.eb_id, MIN(o.emp_code) FROM hrms_ed_official_details o
+            JOIN daily_attendance w ON w.eb_id = o.eb_id AND w.branch_id = 87 AND w.attendance_date = '2026-12-22'
+            WHERE o.active = 1 AND NOT EXISTS (SELECT 1 FROM daily_attendance x
+                                               WHERE x.eb_id = o.eb_id AND x.attendance_date = :d)
+            GROUP BY o.eb_id HAVING COUNT(DISTINCT o.emp_code) = 1 LIMIT :n"""), {"d": d, "n": len(cases)}).fetchall()
+        if len(workers) < len(cases):
+            pytest.skip("not enough free workers on the test day")
+        assert {s for worked, _ in cases for s in worked.split()} <= spells.keys()
+        for (eb_id, _), (worked, _) in zip(workers, cases):
+            for s in worked.split():
+                db.execute(text("""INSERT INTO daily_attendance (attendance_date, attendance_type, branch_id, eb_id,
+                        created_date_time, idle_hours, is_active, spell_hours, status_id, working_hours, spell_id)
+                    VALUES (:d, 'R', 87, :e, NOW(), 0, 1, 8, '3', 8, :s)"""), {"d": d, "e": eb_id, "s": spells[s]})
+        ap.atten_process_bulk(db, 87, d, d, 1)
+        got = defaultdict(dict)
+        for r in db.execute(text("""SELECT emp_code, WShift, work_type, Work_HR, Night_HR, HeadCount FROM ATTEN
+                                    WHERE WDate = :d"""), {"d": d}):
+            got[r.emp_code][r.WShift] = r.work_type
+            assert float(r.HeadCount) == pytest.approx(float(r.Work_HR + r.Night_HR) / 8, abs=0.0006)
+        for (_, ecode), (worked, vouchers) in zip(workers, cases):
+            assert got[ecode] == {s: "VOUCHER" if s in vouchers.split() else "DUTY" for s in worked.split()}, worked
+    finally:
+        db.rollback()
+        db.close()
