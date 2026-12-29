@@ -112,35 +112,11 @@ def test_long_remarks_keep_the_note():
     assert len(out) == ap.REMARKS_LEN and out.endswith("[Attendance Process: DUTY to OT - Holiday]")
 
 
-def test_nbjcl_second_shift_becomes_voucher_and_can_be_undone():
-    g, c = _row("G1"), _row("C", id=2, working=7.5, remarks="late")
-    for s in ("C", "G1"):
-        ap.apply_rules_nbjcl(_days(g, c), DAY, s, ap.Masters())
-    assert (g.type, c.type, c.working, c.idle) == ("R", "C", 7.5, 0)
-    assert ap._remarks(c) == "late [Attendance Process: DUTY to VOUCHER - Already on duty in G1]"
-    alone = _row("C", type="C", remarks=ap._remarks(c))  # the G1 row was removed since
-    ap.apply_rules_nbjcl(_days(alone), DAY, "C", ap.Masters())
-    assert (alone.type, ap._remarks(alone)) == ("R", "late")
-
-
-def test_nbjcl_leaves_other_rows_alone():
-    a, b = _row("A"), _row("B", id=2)  # A + B on one day stays DUTY, as in legacy
-    entered = _row("C", id=3, ecode="E2", type="C", remarks="cash")
-    for s in ("A", "B", "C"):
-        ap.apply_rules_nbjcl(_days(a, b, entered), DAY, s, _masters(holidays={DAY}))
-    assert (a.type, b.type, entered.type, ap._remarks(entered)) == ("R", "R", "C", "cash")
-    old = date(2023, 11, 30)
-    c = _row("C", d=old, id=2)
-    ap.apply_rules_nbjcl(_days(_row("G1", d=old), c), old, "C", ap.Masters())
-    assert c.type == "R"
-
-
-@pytest.mark.parametrize("rules, new", [(ap.apply_rules, "O"), (ap.apply_rules_nbjcl, "C")])
-def test_bulk_keeps_the_note_of_a_row_changed_by_an_earlier_shift(rules, new):
+def test_bulk_keeps_the_note_of_a_row_changed_by_an_earlier_shift():
     a, c = _row("A1"), _row("C", id=2, remarks="late")
     for s in ("A1", "C"):  # A1 already changes the C row; the run of C must not lose the note
-        rules(_days(a, c), DAY, s, _masters())
-    assert c.type == new
+        ap.apply_rules(_days(a, c), DAY, s, _masters())
+    assert c.type == "O"
     assert ap._remarks(c).startswith("late [Attendance Process: DUTY to ") and ap._remarks(c).count("DUTY to") == 1
 
 
@@ -205,7 +181,10 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
                 SELECT attendance_date, 'R', branch_id, eb_id, NOW(), 0, 1, 8, '3', worked_department_id,
                        worked_designation_id, 8, (SELECT MIN(spell_id) FROM spell_mst WHERE spell_code = :s)
                 FROM daily_attendance WHERE daily_atten_id = :i"""), {"i": src, "s": code})
+        daily = text("SELECT * FROM daily_attendance WHERE branch_id = 87 AND attendance_date = :d ORDER BY daily_atten_id")
+        entered = db.execute(daily, {"d": d}).fetchall()
         first = ap.atten_process_bulk(db, 87, d, d, 1)
+        assert db.execute(daily, {"d": d}).fetchall() == entered  # daily_attendance is only read
         rows = text("""SELECT emp_code, WShift, work_type, Shift_HR, Work_HR, Night_HR, HeadCount, mch1_code, mch2_code
                        FROM ATTEN WHERE WDate = :d ORDER BY emp_code, WShift""")
         atten = db.execute(rows, {"d": d}).fetchall()
@@ -218,7 +197,7 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
         c_rows = db.execute(text("""SELECT a.dept_code, a.Work_HR, a.Night_HR, a.HeadCount,
                 da.working_hours - IFNULL(da.idle_hours, 0) AS net
             FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
-            WHERE a.WDate = :d AND a.WShift = 'C' AND a.work_type = 'DUTY'"""), {"d": d}).fetchall()
+            WHERE a.WDate = :d AND a.WShift = 'C'"""), {"d": d}).fetchall()
         assert c_rows
         for r in c_rows:
             special, net = r.dept_code in ("16", "17"), float(r.net)
@@ -229,7 +208,7 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
             assert float(r.HeadCount) == pytest.approx((work + float(r.Night_HR)) / 8, abs=0.0006)
         assert any(r.mch1_code != "-1" for r in atten)
 
-        # the daily rows now say VOUCHER; a second run starts from the raw DUTY again and ends the same
+        # a second run starts from the entered DUTY again and ends the same
         again = ap.atten_process_bulk(db, 87, d, d, 1)
         assert again["changed"] == 0
         assert again["atten"] == {"deleted": len(atten), "inserted": len(atten)}
@@ -240,6 +219,7 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
         db.execute(text("UPDATE ATTEN SET Reason = 'keep' WHERE WDate = :d"), {"d": d})
         assert ap.attn_process(db, 87, d, "C", 1)["atten"] == {"deleted": n_c, "inserted": n_c}
         assert db.execute(rows, {"d": d}).fetchall() == atten
+        assert db.execute(daily, {"d": d}).fetchall() == entered
         kept = db.execute(text("SELECT COUNT(*) FROM ATTEN WHERE WDate = :d AND Reason = 'keep'"), {"d": d}).scalar()
         assert kept == len(atten) - n_c
 
