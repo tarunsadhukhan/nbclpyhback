@@ -880,7 +880,7 @@ def wages_process_status(
 
 # ─── Process (1): data collection ──────────────────────────────────────────
 # Runs wages_data_collection.sql (the mill's step-by-step collection script, kept next to this
-# module) for one period: one INSERT per step into nbjcl_wages_data_collection.
+# module) for one period: one INSERT per step into nbjcl_wages_data_collection. Attendance and night hours: ATTEN.
 _COLLECTION_SQL = Path(__file__).with_name("wages_data_collection.sql")
 # The script's own period variables are replaced by the period picked on the page.
 _SCRIPT_VARS = re.compile(r"SET\s+@(branch_id|from_date|to_date|period_id|lwf_amt)\b", re.I)
@@ -908,6 +908,7 @@ def run_wages_data_collection(db: Session, branch_id: int, period_id: int, lwf_a
     from src.hrms.leaveProcess import refuse_unprocessed_paid_leaves  # imports this module
 
     refuse_unprocessed_paid_leaves(db, branch_id, p)
+    require_processed(db, p["from_date"], p["to_date"])
     lines = [ln for ln in _COLLECTION_SQL.read_text(encoding="utf-8").splitlines()
              if not ln.lstrip().startswith("--")]
     # the script is written against the nbjcl schema; run it in the tenant's own database
@@ -915,6 +916,16 @@ def run_wages_data_collection(db: Session, branch_id: int, period_id: int, lwf_a
     conn = db.connection()  # one connection: the script relies on @variables and temporary tables
     conn.exec_driver_sql("SET @branch_id = %s, @from_date = %s, @to_date = %s, @period_id = %s, @lwf_amt = %s",
                          (branch_id, p["from_date"], p["to_date"], p["id"], lwf_amt))
+    # the script's attendance: the period's ATTEN rows, night hours included
+    for name in ("_dc_atten", "_dc_atten2"):
+        conn.exec_driver_sql(f"DROP TEMPORARY TABLE IF EXISTS {name}")
+        conn.execute(text(f"""
+            CREATE TEMPORARY TABLE {name} (KEY (eb_id)) AS
+            SELECT d.attendance_date, d.eb_id, d.branch_id, d.is_active, d.status_id, d.attendance_type,
+                   d.working_hours, IFNULL(d.idle_hours, 0) AS idle_hours, IFNULL(d.night_hours, 0) AS night_hours,
+                   d.spell_id, d.worked_department_id, d.worked_designation_id
+            FROM {ATTEN_DA} d WHERE d.attendance_date BETWEEN :f AND :t"""),
+                     {"f": p["from_date"], "t": p["to_date"]})
     steps: list[dict] = []
     for st in statements:
         if _SCRIPT_VARS.match(st):
