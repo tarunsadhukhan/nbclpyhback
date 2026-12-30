@@ -6,6 +6,10 @@
 -- Field rules : E:\sme\Smart_Eye\PayWages_Field_Lineage.xlsx
 -- Pattern     : E:\test\nbcl\data\insertdatacollection.txt (steps 1 and 2 are that file's queries)
 --
+-- Attendance comes from ATTEN only (user, 2026-12-30), never daily_attendance: _dc_atten / _dc_atten2 are two
+-- copies of the period's ATTEN rows, in the shape of daily_attendance, that run_wages_data_collection creates
+-- first (two, because MySQL cannot open a temporary table twice in one statement).
+--
 -- Run top to bottom in ONE session (the loan steps use temporary tables, step 25 reads
 -- the rows written by steps 1-4).
 -- =====================================================================================
@@ -60,7 +64,7 @@ SELECT
     ) AS othours,
     SUM(da.idle_hours),
     'ATT' AS updt_from
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.pay_period pp
     ON da.attendance_date BETWEEN pp.FROM_DATE AND pp.TO_DATE
     AND da.branch_id = pp.branch_id
@@ -76,9 +80,9 @@ GROUP BY
 
 -- =====================================================================================
 -- 2. NSh (night shift)  ->  ns_hrs, ot_ns_hrs
---    C-shift days, per day on net hours (working - idle), 2 decimals, then summed:
---      8 hrs -> hrs x 0.0625 (0.50),  5 hrs or more -> hrs x 0.0667 (7.5 -> 0.50, 7 -> 0.47),
---      below 5 -> 0. Regular days -> ns_hrs, overtime days -> ot_ns_hrs.
+--    ATTEN.Night_HR as the Attendance Process wrote it, not worked out again here.
+--      Shifts C, C2 and G3, as legacy SP_WagesProcessing_GetAtten.
+--      Regular days -> ns_hrs, overtime days -> ot_ns_hrs.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -91,45 +95,21 @@ INSERT INTO nbjcl.nbjcl_wages_data_collection
 SELECT
     da.eb_id,
     pp.id AS pay_period_id,
-    SUM(
-        CASE
-            WHEN da.attendance_type = 'R' THEN
-                ROUND(CASE
-                          WHEN (da.working_hours - IFNULL(da.idle_hours, 0)) = 8
-                          THEN (da.working_hours - IFNULL(da.idle_hours, 0)) * 0.0625
-                          WHEN (da.working_hours - IFNULL(da.idle_hours, 0)) >= 5
-                          THEN (da.working_hours - IFNULL(da.idle_hours, 0)) * 0.0667
-                          ELSE 0
-                      END, 2)
-            ELSE 0
-        END
-    ) AS ns_workinghrs,
-    SUM(
-        CASE
-            WHEN da.attendance_type = 'O' THEN
-                ROUND(CASE
-                          WHEN (da.working_hours - IFNULL(da.idle_hours, 0)) = 8
-                          THEN (da.working_hours - IFNULL(da.idle_hours, 0)) * 0.0625
-                          WHEN (da.working_hours - IFNULL(da.idle_hours, 0)) >= 5
-                          THEN (da.working_hours - IFNULL(da.idle_hours, 0)) * 0.0667
-                          ELSE 0
-                      END, 2)
-            ELSE 0
-        END
-    ) AS nsothrs,
+    SUM(CASE WHEN da.attendance_type = 'R' THEN da.night_hours ELSE 0 END) AS ns_workinghrs,
+    SUM(CASE WHEN da.attendance_type = 'O' THEN da.night_hours ELSE 0 END) AS nsothrs,
     'NSH'
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.pay_period pp
     ON da.attendance_date BETWEEN pp.FROM_DATE AND pp.TO_DATE
     AND da.branch_id = pp.branch_id
-LEFT JOIN nbjcl.spell_mst sm
-    ON da.spell_id = sm.spell_id
+INNER JOIN nbjcl.spell_mst sp
+    ON sp.spell_id = da.spell_id
 WHERE pp.ID = @period_id
   AND da.branch_id = @branch_id
   AND da.is_active = 1
   AND da.status_id = 3
   AND da.attendance_type IN ('R', 'O')
-  AND sm.spell_name = 'C'
+  AND sp.spell_code IN ('C', 'C2', 'G3')
 GROUP BY
     da.eb_id,
     pp.id;
@@ -595,7 +575,7 @@ SELECT
 FROM (
     SELECT da.eb_id, sh.shift_name, dm.occu_code, oc.factor, oc.tag,
            SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     INNER JOIN nbjcl.designation_mst dm
         ON dm.designation_id = da.worked_designation_id
     INNER JOIN nbjcl.spell_mst sp
@@ -626,7 +606,7 @@ INNER JOIN (
     FROM (
         SELECT da.eb_id, sh.shift_name,
                SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-        FROM nbjcl.daily_attendance da
+        FROM _dc_atten2 da
         INNER JOIN nbjcl.designation_mst dm
             ON dm.designation_id = da.worked_designation_id
         INNER JOIN nbjcl.spell_mst sp
@@ -730,7 +710,7 @@ SELECT
     @period_id,
     SUM(ROUND((da.working_hours - IFNULL(da.idle_hours, 0)) * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'BEAMCHG'
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.sub_dept_mst sd
     ON sd.sub_dept_id = da.worked_department_id
 INNER JOIN nbjcl.hrms_ed_official_details o
@@ -754,8 +734,7 @@ GROUP BY
 -- =====================================================================================
 -- 19. oil amount  ->  Oil_Amt      (misc_earn_mst rule 'OIL CHARGE')
 --     Legacy SP_WagesProcessing_Daily: (regular hours + night hours) x rate, rounded on every
---     attendance row. Night hours as legacy Attn_Process: C shift of 5 hrs or more, hours x
---     0.066667 (x 0.0625 in dept 16 / 17), 2 decimals.
+--     attendance row. Night hours = ATTEN.Night_HR.
 -- =====================================================================================
 INSERT INTO nbjcl.nbjcl_wages_data_collection
 (
@@ -768,20 +747,12 @@ SELECT
     da.eb_id,
     @period_id,
     SUM(ROUND(
-        (da.working_hours - IFNULL(da.idle_hours, 0)
-         + CASE WHEN sp.spell_name = 'C' AND da.working_hours - IFNULL(da.idle_hours, 0) >= 5
-                THEN ROUND((da.working_hours - IFNULL(da.idle_hours, 0))
-                           * CASE WHEN dp.dept_code IN ('16', '17') THEN 0.0625 ELSE 0.066667 END, 2)
-                ELSE 0 END)
+        (da.working_hours - IFNULL(da.idle_hours, 0) + da.night_hours)
         * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'OIL'
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.sub_dept_mst sd
     ON sd.sub_dept_id = da.worked_department_id
-INNER JOIN nbjcl.dept_mst dp
-    ON dp.dept_id = sd.dept_id
-LEFT JOIN nbjcl.spell_mst sp
-    ON sp.spell_id = da.spell_id
 INNER JOIN nbjcl.hrms_ed_official_details o
     ON o.eb_id = da.eb_id AND o.active = 1
 INNER JOIN nbjcl.misc_earn_mst m
@@ -892,7 +863,7 @@ SELECT
     @period_id,
     SUM(ROUND((da.working_hours - IFNULL(da.idle_hours, 0)) * CAST(m.rate_per_hr AS DECIMAL(18, 6)), 2)),
     'MISC'
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.sub_dept_mst sd
     ON sd.sub_dept_id = da.worked_department_id
 INNER JOIN nbjcl.hrms_ed_official_details o
@@ -981,7 +952,7 @@ HAVING SUM(h.Adj_DAAmt) <> 0;
 --        + CASE WHEN MAX(da.worked_designation_id = <1609 id>) = 1
 --                AND SUM(da.working_hours - da.idle_hours) >= 46 THEN 50 ELSE 0 END,
 --        'INCENTIVE'
--- FROM nbjcl.daily_attendance da
+-- FROM _dc_atten da
 -- WHERE da.branch_id = @branch_id AND da.attendance_date BETWEEN @from_date AND @to_date
 --   AND da.is_active = 1 AND da.status_id = 3 AND da.attendance_type = 'R'
 --   AND da.worked_designation_id IN (<1609 id>, <1608 id>)
@@ -1141,7 +1112,7 @@ FROM (
         por.FBasic_HR AS fbasic_hr,
         IFNULL(CASE WHEN g.cata_code IN ('02', '03') THEN poo.Rate END, por.FBasic) AS rate,
         SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     LEFT JOIN nbjcl.designation_mst dm
         ON dm.designation_id = da.worked_designation_id
     LEFT JOIN nbjcl.hrms_ed_official_details o
@@ -1203,7 +1174,7 @@ SELECT
     @period_id,
     ROUND(SUM(da.working_hours - IFNULL(da.idle_hours, 0)) * 0.51, 2),
     'VBASIC'
-FROM nbjcl.daily_attendance da
+FROM _dc_atten da
 INNER JOIN nbjcl.designation_mst dm
     ON dm.designation_id = da.worked_designation_id
 INNER JOIN nbjcl.hrms_ed_official_details o
@@ -1320,7 +1291,7 @@ SELECT
 FROM (
     SELECT da.eb_id, oc.dept, oc.factor, sp.spell_code AS shift,
            SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     INNER JOIN nbjcl.designation_mst dm
         ON dm.designation_id = da.worked_designation_id
     INNER JOIN nbjcl.spell_mst sp
@@ -1357,7 +1328,7 @@ LEFT JOIN (
     INNER JOIN (
         SELECT CASE dm.occu_code WHEN '3005' THEN '30' ELSE '32' END AS dept, sp.spell_code AS shift,
                SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-        FROM nbjcl.daily_attendance da
+        FROM _dc_atten2 da
         INNER JOIN nbjcl.designation_mst dm
             ON dm.designation_id = da.worked_designation_id
         INNER JOIN nbjcl.spell_mst sp
@@ -1415,7 +1386,7 @@ SELECT
 FROM (
     SELECT da.eb_id, dm.occu_code AS occ, sh.shift_name,
            SUM(da.working_hours - IFNULL(da.idle_hours, 0)) AS hrs
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     INNER JOIN nbjcl.designation_mst dm
         ON dm.designation_id = da.worked_designation_id
     INNER JOIN nbjcl.spell_mst sp
@@ -1495,7 +1466,7 @@ SELECT
     'VBASICPRS'
 FROM (
     SELECT DISTINCT da.eb_id, dm.occu_code AS occ, sh.shift_name
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     INNER JOIN nbjcl.designation_mst dm
         ON dm.designation_id = da.worked_designation_id
     INNER JOIN nbjcl.spell_mst sp
@@ -2650,7 +2621,7 @@ LEFT JOIN (
     -- department and shift the employee did regular duty in (slip code /dept/shift)
     SELECT da.eb_id, MAX(d.dept_code) AS dept_code,
            CONCAT('/', MAX(d.dept_code), '/', IFNULL(MAX(sp.spell_code), '')) AS ods
-    FROM nbjcl.daily_attendance da
+    FROM _dc_atten da
     INNER JOIN nbjcl.sub_dept_mst sd ON sd.sub_dept_id = da.worked_department_id
     INNER JOIN nbjcl.dept_mst d ON d.dept_id = sd.dept_id
     LEFT JOIN nbjcl.spell_mst sp ON sp.spell_id = da.spell_id

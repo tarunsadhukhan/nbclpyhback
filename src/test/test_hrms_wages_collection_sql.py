@@ -68,12 +68,20 @@ def test_beam_change_is_rounded_per_attendance_row():
 
 
 def test_oil_charge_includes_night_hours():
-    """Legacy pays oil on work + night hours (Attn_Process night factor), not on work hours alone."""
+    """Legacy pays oil on work + night hours, not on work hours alone."""
     step = [st for st in _statements() if "'OIL'" in st]
     assert len(step) == 1
     sql = " ".join(step[0].split())
-    assert "sp.spell_name = 'C'" in sql
-    assert "IN ('16', '17') THEN 0.0625 ELSE 0.066667" in sql
+    assert "(da.working_hours - IFNULL(da.idle_hours, 0) + da.night_hours)" in sql
+
+
+def test_attendance_and_night_hours_come_from_atten_only():
+    statements = _statements()
+    assert not [st for st in statements if "daily_attendance" in st]
+    night = " ".join(next(st for st in statements if "'NSH'" in st.split("FROM")[0]).split())
+    assert "THEN da.night_hours" in night and "0.06" not in night
+    # MySQL cannot open a temporary table twice in one statement
+    assert all(st.count("_dc_atten da") <= 1 and st.count("_dc_atten2 da") <= 1 for st in statements)
 
 
 def test_attendance_incentive_counts_adjusted_hours():
