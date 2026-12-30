@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session
 from src.config.db import get_tenant_db
 from src.authorization.utils import get_current_user_with_refresh
 from src.models.mst import WagesQualityMst
+from src.common.list_filters import filter_rows
 from src.common.utils import parse_json_body
 
 router = APIRouter()
@@ -131,6 +132,16 @@ def get_quality_table(
         all_data = [dict(row._mapping) for row in result]
         for row in all_data:
             row["status_name"] = STATUS_NAMES.get(row.get("status_id"), "")
+        # An old row without a status counts as Open, as on the page.
+        status = request.query_params.get("status_id")
+        if status:
+            all_data = [r for r in all_data if str(r.get("status_id") or STATUS_OPEN) == status]
+        all_data = filter_rows(
+            all_data, request.query_params,
+            contains=("quality_code", "quality_desc"),
+            exact={"dept_name": ("dept_name",), "active": ("active",)},
+            numbers=("conv_factor",),
+        )
 
         # ponytail: in-memory pagination, same as grade master; SQL LIMIT if the table grows
         total = len(all_data)

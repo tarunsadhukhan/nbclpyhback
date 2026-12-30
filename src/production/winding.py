@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
 from src.authorization.utils import get_current_user_with_refresh
+from src.common.list_filters import filter_rows
 from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
 from src.hrms.outsiderRate import get_rate_shifts_query
@@ -409,6 +410,12 @@ def get_winding_prod_table(
             "search": f"%{search}%" if search else None,
         }).fetchall()
         all_data = [dict(r._mapping) for r in rows]
+        all_data = filter_rows(
+            all_data, request.query_params,
+            contains=("emp_code", "emp_name"),
+            exact={"shift": ("shift",), "wdg_q_id": ("wdg_q_id",), "unit": ("unit",)},
+            numbers=("grist", "prod_hrs", "prod_kg"),
+        )
 
         # ponytail: in-memory pagination like the sibling pages; SQL LIMIT if it grows
         total = len(all_data)

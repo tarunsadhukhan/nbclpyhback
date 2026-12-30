@@ -29,6 +29,7 @@ from sqlalchemy.sql import text
 
 from src.authorization.utils import get_current_user_with_refresh
 from src.config.db import get_tenant_db
+from src.common.list_filters import filter_rows
 from src.common.utils import parse_json_body
 from src.hrms.leaveBalance import (
     DAYS_OF_WEEK,
@@ -286,6 +287,17 @@ def leave_request_list(
         }).fetchall()
 
         all_data = [dict(r._mapping) for r in rows]
+        # Leaves with at least one day inside the asked dates.
+        from_date = request.query_params.get("from_date")
+        to_date = request.query_params.get("to_date")
+        if from_date:
+            all_data = [r for r in all_data if str(r["leave_to_date"] or "")[:10] >= from_date]
+        if to_date:
+            all_data = [r for r in all_data if r["leave_from_date"] and str(r["leave_from_date"])[:10] <= to_date]
+        all_data = filter_rows(
+            all_data, request.query_params,
+            contains=("worker_name",), exact={"day_off": ("day_off",)}, numbers=("non_working_days",),
+        )
         total = len(all_data)
         start = (page - 1) * page_size
         paginated = all_data[start : start + page_size]
