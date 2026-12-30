@@ -24,6 +24,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import text
 
 from src.authorization.utils import get_current_user_with_refresh
+from src.common.list_filters import filter_rows
 from src.common.utils import parse_json_body
 from src.config.db import get_tenant_db
 from src.hrms.outsiderRate import get_rate_shifts_query
@@ -316,6 +317,13 @@ def get_weaving_prod_table(
             m = dict(r._mapping)
             m["quality_type"] = _dept_type(m.pop("dept_desc"))
             all_data.append(m)
+        all_data = filter_rows(
+            all_data, request.query_params,
+            contains=("emp_code", "emp_name"),
+            exact={"shift": ("shift",), "quality_id": ("quality_id",), "quality_type": ("quality_type",),
+                   "line_no": ("line_no",), "machine_id": ("machine_id", "machine_id2")},
+            numbers=("wk_hrs", "prod_qty"),
+        )
 
         # ponytail: in-memory pagination like the sibling pages; SQL LIMIT if it grows
         total = len(all_data)
