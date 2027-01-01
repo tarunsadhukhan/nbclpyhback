@@ -14,10 +14,10 @@ When remarks would pass its 255 characters the entered text is shortened, never 
 
 NBJCL (branch 87) shares the screens and endpoints but has its own Attn_Process (Smart_Eye_Jute_Northbrook_Live,
 read 2026-12-29), run by rebuild_atten_nbjcl: it rebuilds the tenant's ATTEN rows of the dates and shifts from
-daily_attendance and NEVER changes daily_attendance (user, 2026-12-29). Second duty of the day DUTY -> VOUCHER,
-Night_HR and HeadCount follow legacy; a full C shift outside depts 16 / 17 counts 7.5 hours. The NBJCL wages and
-reports read daily_attendance, so none of this reaches them; ATTEN itself is read only for dates before the web
-cut-over (2026-07-01).
+daily_attendance and NEVER changes daily_attendance (user, 2026-12-29). The hours, Night_HR, HeadCount and second duty
+DUTY -> VOUCHER rules are the procedure's own (user, 2027-01-01: no 7.5-hour C shift, no second shift -> OT), with
+the web's shift codes A and B added to its shift lists, as A1 and B1. Not in the procedure (user, 2027-01-01): every row
+of a worker on approved leave that day becomes VOUCHER. The NBJCL wages and reports read ATTEN (nbjclAtten.py): VOUCHER is left out of the wages.
 
 The rest is Winsome. Only DUTY rows are changed; vouchers and other types stay as entered. Of several rows of one
 worker in the same date + shift only the latest counts, as in legacy. Masters are the legacy ones mirrored into the
@@ -57,11 +57,11 @@ _SECOND_SHIFT = (
     (("G2",), ("G1", "A1", "A2")),
     (("C",), ("A1", "A2", "B1", "B2", "G1", "G2")),
 )
-# the same for NBJCL's ATTEN rows, where it becomes VOUCHER
+# the same for NBJCL's ATTEN rows, where it becomes VOUCHER: Attn_Process's lists, plus the web's A (as A1) and B (as B1)
 _SECOND_SHIFT_NBJCL = (
-    (("B1", "B2"), ("A1",)),
-    (("G2",), ("G1", "A1")),
-    (("C",), ("A1", "A2", "B1", "B2", "G1", "G2")),
+    (("B", "B1", "B2"), ("A", "A1")),
+    (("G2",), ("G1", "A", "A1")),
+    (("C",), ("A", "A1", "A2", "B", "B1", "B2", "G1", "G2")),
 )
 _ONE_LOOM_DEPT, _ONE_LOOM_OCPS = "111", ("070304", "070305")
 
@@ -301,6 +301,7 @@ _RAW_ATTEN = """
                IFNULL(da.spell_hours, 0) AS Shift_HR, IFNULL(da.idle_hours, 0) AS GatePass_HR,
                GREATEST(IFNULL(da.working_hours, 0) - IFNULL(da.idle_hours, 0), 0) AS Work_HR,
                da.created_date_time, IFNULL(CAST(da.updated_by AS CHAR), '') AS UpdatedBy,
+               da.eb_id, 0 AS on_leave,  -- set by rebuild_atten_nbjcl
                ROW_NUMBER() OVER (PARTITION BY o.emp_code, da.attendance_date, sp.spell_code
                                   ORDER BY da.daily_atten_id DESC) AS rn
         FROM daily_attendance da
@@ -333,18 +334,16 @@ _INSERT_ATTEN = """
            r.created_date_time, '1900-01-01', '', r.UpdatedBy, ''
     FROM _raw_atten r"""
 
-# Attn_Process's hour rules in its order (C-shift Work_HR as the user set it); each runs on the processed dates only
+# Attn_Process's hour rules in its order; each runs on the processed dates only
 _ATTEN_HOURS = (
     # every web date is after the procedure's 01/02/2026 switch from a fixed 7.5 to the shift's own hours
     """Shift_HR = (SELECT s.ShiftHrs FROM Shift s WHERE s.SHIFTID = 'C' LIMIT 1)
        WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
-    # The C shift differs from the procedure (user, 2026-12-29): Work_HR stays the entered working - idle hours
-    # instead of Shift_HR - GatePass_HR, and a full 8 counts as 7.5. Rows entered as VOUCHER keep their hours and
-    # get no night hours, as in legacy
-    """Work_HR = 7.5
-       WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C' AND Work_HR = 8""",
-    """Night_HR = IF(dept_code IN ('16', '17'), 0.0625, 0.066667) * Work_HR
-       WHERE work_type IN ('DUTY', 'OT') AND WShift = 'C'""",
+    # the worked hours entered on the web do not count here, only the gate pass
+    """Work_HR = Shift_HR - GatePass_HR, Night_HR = 0.066667 * (Shift_HR - GatePass_HR)
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
+    """Night_HR = 0.0625 * Work_HR
+       WHERE work_type IN ('DUTY', 'OT') AND dept_code IN ('16', '17') AND WShift = 'C'""",
     """Night_HR = 0.0625 * Work_HR
        WHERE work_type = 'DUTY' AND WShift = 'G3' AND ocp_code IN ('1617', '1618', '1702', '1703', '1705')""",
     "Night_HR = 0 WHERE work_type IN ('DUTY', 'OT') AND WShift = 'C' AND Work_HR < 5",
@@ -353,8 +352,8 @@ _ATTEN_HOURS = (
 
 def rebuild_atten_nbjcl(db: Session, branch_id: int, from_d: date, to_d: date, wshift: str | None = None) -> dict:
     """NBJCL's ATTEN_PROCESS_BULK (or, with wshift, Attn_Process) on the tenant's ATTEN: for each (date, shift) that has approved attendance delete
-    the ATTEN rows, insert them again and apply Attn_Process's rules. Other dates / shifts are left alone. Set based:
-    the procedure's shift-by-shift loop ends in the same rows. Caller commits.
+    the ATTEN rows, insert them again and apply Attn_Process's rules,
+    then approved leave -> VOUCHER. Other dates / shifts are left alone. Set based: the procedure's shift-by-shift loop ends in the same rows. Caller commits.
     Unlike Attn_Process, a shift without approved attendance is not emptied: that would wipe the copied legacy
     history of dates the web has no attendance for.
 
@@ -366,6 +365,14 @@ def rebuild_atten_nbjcl(db: Session, branch_id: int, from_d: date, to_d: date, w
     # lock the daily_attendance rows read until the commit and hold up attendance being marked meanwhile
     db.execute(text(f"CREATE TEMPORARY TABLE _raw_atten (KEY (WDate, WShift)) AS {_RAW_ATTEN} LIMIT 0"), k)
     raw = [dict(r._mapping) for r in db.execute(text(_RAW_ATTEN), k)]
+    # approved leaves of any type, read once: leave_transactions has no index for a lookup per attendance row
+    leaves = defaultdict(list)
+    for x in db.execute(text("""SELECT eb_id, leave_from_date, leave_to_date FROM leave_transactions
+                                WHERE branch_id = :b AND status = '3' AND leave_from_date <= :t
+                                  AND leave_to_date >= :f"""), k):
+        leaves[x.eb_id].append((x.leave_from_date, x.leave_to_date))
+    for r in raw:
+        r["on_leave"] = int(any(a <= r["WDate"] <= z for a, z in leaves.get(r["eb_id"], ())))
     if raw:
         cols = list(raw[0])
         db.execute(text(f"INSERT INTO _raw_atten ({', '.join(cols)}) VALUES ({', '.join(':' + c for c in cols)})"), raw)
@@ -394,6 +401,9 @@ def rebuild_atten_nbjcl(db: Session, branch_id: int, from_d: date, to_d: date, w
                  ON s.WDate = a.WDate AND s.emp_code = a.emp_code
                SET a.work_type = 'VOUCHER'
                WHERE a.WDate IN :days AND a.work_type = 'DUTY' AND a.WShift IN :tgt""", src=sources, tgt=targets)
+    # whatever type was entered: every row of a leave day becomes VOUCHER
+    run("""UPDATE ATTEN a JOIN _raw_atten r ON r.ID = a.ID AND r.WDate = a.WDate
+           SET a.work_type = 'VOUCHER' WHERE a.WDate IN :days AND r.on_leave = 1""")
     db.execute(text("DROP TEMPORARY TABLE IF EXISTS _raw_atten"))
     return {"shifts": shifts, "rows": sum(x["rows"] for x in shifts), "changed": 0,  # daily_attendance: none
             "atten": {"deleted": deleted, "inserted": inserted}}

@@ -174,7 +174,7 @@ def _presence(r: dict) -> float:
 
 def _hands(r: dict) -> float:
     """Hands of one attendance row = (work + night hours) / 8, as ATTEN.HeadCount (user, 2026-12-29): a full C shift
-    is 7.5 + 0.5 = 1 hand."""
+    processed by Attn_Process's rule is (8 + 0.53) / 8 = 1.067 hands."""
     return (r["work_hr"] + r["night_hr"]) / 8.0
 
 
