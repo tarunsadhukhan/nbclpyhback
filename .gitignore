@@ -14,3 +14,8 @@ dbqueries/env/
 
 # SQL Server login
 sqlserver.env
+
+# Legacy SmartEye program (holds passwords) and report PDFs with workers' pay details.
+# Never commit: the GitHub repo is public.
+docs/superpowers/Smart_Eye/
+docs/reports/
