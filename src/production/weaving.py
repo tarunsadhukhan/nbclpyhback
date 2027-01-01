@@ -257,6 +257,7 @@ def weaving_prod_setup(
                     {
                         "value": str(m["eb_id"]),
                         "label": f"{m['emp_code'] or m['eb_id']} - {(m['full_name'] or '').strip()}",
+                        "emp_code": m["emp_code"],
                     }
                     for m in (dict(r._mapping) for r in employees)
                 ],
@@ -275,6 +276,7 @@ def weaving_prod_setup(
                     {
                         "value": str(m["quality_id"]),
                         "label": f"{m['quality_code']} - {m['quality_desc'] or ''}".rstrip(" -"),
+                        "quality_code": m["quality_code"],
                         "quality_rate": float(m["quality_rate"]) if m["quality_rate"] is not None else None,
                         "quality_type": _dept_type(m["dept_desc"]),
                     }
@@ -383,6 +385,77 @@ def weaving_prod_create(
             "payable_amt": record.payable_amt,
         }
     except HTTPException:
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@router.post("/weaving_prod_replace_date")
+def weaving_prod_replace_date(
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_tenant_db),
+    token_data: dict = Depends(get_current_user_with_refresh),
+):
+    """Excel upload: `rows` become the ONLY entries of branch_id + prod_date.
+
+    The date's existing entries are soft-deleted and the rows inserted in one
+    transaction, so a failure leaves the date as it was. Entries are removed only
+    when `confirmed_existing` equals their current number; otherwise 409 with
+    that number, for the user to confirm.
+    """
+    try:
+        body = parse_json_body(request)
+        rows = body.get("rows")
+        if not isinstance(rows, list) or not rows:
+            raise HTTPException(status_code=400, detail="rows is required")
+        branch_id = _int(body, "branch_id")
+
+        parsed, errors, seen, rates = [], [], {}, {}
+        for n, row in enumerate(rows, start=1):
+            try:
+                values = _parse_body({**row, "branch_id": branch_id, "prod_date": body.get("prod_date")})
+                key = (values["eb_id"], values["shift"], values["quality_id"])
+                if key in seen:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Same worker, shift and quality as row {seen[key]}",
+                    )
+                seen[key] = n
+                if values["quality_id"] not in rates:
+                    rates[values["quality_id"]] = _resolve_rate(db, values["quality_id"])
+                parsed.append(values)
+            except HTTPException as e:
+                errors.append({"row": n, "error": e.detail})
+        if errors:
+            raise HTTPException(status_code=400, detail={"message": "Nothing was saved", "errors": errors})
+
+        existing = db.query(WeavingProduction).filter(
+            WeavingProduction.branch_id == branch_id,
+            WeavingProduction.prod_date == parsed[0]["prod_date"],
+            WeavingProduction.active == 1,
+        ).with_for_update().all()
+        if len(existing) != (_int_or_none(body, "confirmed_existing") or 0):
+            raise HTTPException(status_code=409, detail={
+                "message": f"{len(existing)} entries already exist for this date",
+                "existing": len(existing),
+            })
+
+        for old in existing:
+            old.active = 0
+        records = [WeavingProduction(**v, rate=rates[v["quality_id"]], active=1) for v in parsed]
+        db.add_all(records)
+        db.flush()
+        ids = [r.weaving_prod_id for r in records]
+        db.commit()
+        return {
+            "message": "Weaving production entries saved successfully",
+            "removed": len(existing),
+            "weaving_prod_ids": ids,
+        }
+    except HTTPException:
+        db.rollback()
         raise
     except Exception as e:
         db.rollback()
