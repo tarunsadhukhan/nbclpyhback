@@ -179,6 +179,7 @@ from src.hrms.wagesSalaryProcess import router as hrms_wages_salary_process_rout
 from src.hrms.winsomeWagesProcess import router as hrms_winsome_wages_router
 from src.hrms.winsomeGratuity import router as hrms_winsome_gratuity_router
 from src.hrms.winsomeAttendanceProcess import router as hrms_winsome_atten_router
+from src.hrms.winsomeAttenBulk import router as hrms_winsome_atten_bulk_router
 from src.hrms.winsomeWagesAdjustment import router as hrms_winsome_wages_adj_router
 from src.hrms.winsomeLayoff import router as hrms_winsome_layoff_router
 from src.hrms.winsomePlCl import router as hrms_winsome_plcl_router
@@ -401,6 +402,7 @@ app.include_router(hrms_wages_salary_process_router, prefix="/api/hrms", tags=["
 app.include_router(hrms_winsome_wages_router, prefix="/api/hrms", tags=["hrms-winsome-wages"])
 app.include_router(hrms_winsome_gratuity_router, prefix="/api/winsomeGratuity", tags=["hrms-winsome-gratuity"])
 app.include_router(hrms_winsome_atten_router, prefix="/api/hrms", tags=["hrms-winsome-attendance"])
+app.include_router(hrms_winsome_atten_bulk_router, prefix="/api/hrms", tags=["hrms-winsome-attendance"])
 app.include_router(hrms_winsome_wages_adj_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
 app.include_router(hrms_winsome_layoff_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
 app.include_router(hrms_winsome_plcl_router, prefix="/api/winsomeEntries", tags=["hrms-winsome-entries"])
