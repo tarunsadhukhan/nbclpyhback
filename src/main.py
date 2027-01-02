@@ -177,6 +177,7 @@ from src.hrms.holidayProcess import router as hrms_holiday_process_router
 from src.hrms.loanTransactions import router as hrms_loan_transactions_router
 from src.hrms.wagesSalaryProcess import router as hrms_wages_salary_process_router
 from src.hrms.winsomeWagesProcess import router as hrms_winsome_wages_router
+from src.hrms.winsomeSalaryProcess import router as hrms_winsome_salary_router
 from src.hrms.winsomeGratuity import router as hrms_winsome_gratuity_router
 from src.hrms.winsomeAttendanceProcess import router as hrms_winsome_atten_router
 from src.hrms.winsomeAttenBulk import router as hrms_winsome_atten_bulk_router
@@ -400,6 +401,7 @@ app.include_router(hrms_holiday_process_router, prefix="/api/hrms", tags=["hrms-
 app.include_router(hrms_loan_transactions_router, prefix="/api/hrms", tags=["hrms-loan-transactions"])
 app.include_router(hrms_wages_salary_process_router, prefix="/api/hrms", tags=["hrms-wages-salary-process"])
 app.include_router(hrms_winsome_wages_router, prefix="/api/hrms", tags=["hrms-winsome-wages"])
+app.include_router(hrms_winsome_salary_router, prefix="/api/hrms", tags=["hrms-winsome-salary"])
 app.include_router(hrms_winsome_gratuity_router, prefix="/api/winsomeGratuity", tags=["hrms-winsome-gratuity"])
 app.include_router(hrms_winsome_atten_router, prefix="/api/hrms", tags=["hrms-winsome-attendance"])
 app.include_router(hrms_winsome_atten_bulk_router, prefix="/api/hrms", tags=["hrms-winsome-attendance"])
