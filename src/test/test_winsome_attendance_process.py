@@ -193,9 +193,9 @@ def test_live_nbjcl_bulk_rebuilds_atten_and_repeats():
             ON o.eb_id = da.eb_id AND o.active = 1 WHERE da.daily_atten_id = :i"""), {"i": src}).scalar()
         mine = {r.WShift: r for r in atten if r.emp_code == ecode}
         assert (mine["G1"].work_type, mine["C"].work_type) == ("DUTY", "VOUCHER")
-        # Work_HR = the C shift's 8 hours - gate pass outside depts 16 / 17, else working - idle; night hours follow it
+        # Work_HR = 7.5 - gate pass for the C shift outside depts 16 / 17, else working - idle; night hours follow it
         c_rows = db.execute(text("""SELECT a.dept_code, a.Work_HR, a.Night_HR, a.HeadCount,
-                da.working_hours - IFNULL(da.idle_hours, 0) AS net, 8 - IFNULL(da.idle_hours, 0) AS shift_net, da.attendance_type AS entered
+                da.working_hours - IFNULL(da.idle_hours, 0) AS net, GREATEST(7.5 - IFNULL(da.idle_hours, 0), 0) AS shift_net, da.attendance_type AS entered
             FROM ATTEN a JOIN daily_attendance da ON da.daily_atten_id = a.ID
             WHERE a.WDate = :d AND a.WShift = 'C'"""), {"d": d}).fetchall()
         assert c_rows

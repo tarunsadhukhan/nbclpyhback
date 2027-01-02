@@ -15,7 +15,8 @@ When remarks would pass its 255 characters the entered text is shortened, never 
 NBJCL (branch 87) shares the screens and endpoints but has its own Attn_Process (Smart_Eye_Jute_Northbrook_Live,
 read 2026-12-29), run by rebuild_atten_nbjcl: it rebuilds the tenant's ATTEN rows of the dates and shifts from
 daily_attendance and NEVER changes daily_attendance (user, 2026-12-29). The hours, Night_HR, HeadCount and second duty
-DUTY -> VOUCHER rules are the procedure's own (user, 2027-01-01: no 7.5-hour C shift, no second shift -> OT), with
+DUTY -> VOUCHER rules are the procedure's own (user, 2027-01-01: no second shift -> OT),
+except that a C shift outside depts 16 / 17 counts 7.5 hours less gate pass, not 8 (user, 2027-01-02), and with
 the web's shift codes A and B added to its shift lists, as A1 and B1. Not in the procedure (user, 2027-01-01): every row
 of a worker on approved leave that day becomes VOUCHER. The NBJCL wages and reports read ATTEN (nbjclAtten.py): VOUCHER is left out of the wages.
 
@@ -339,8 +340,9 @@ _ATTEN_HOURS = (
     # every web date is after the procedure's 01/02/2026 switch from a fixed 7.5 to the shift's own hours
     """Shift_HR = (SELECT s.ShiftHrs FROM Shift s WHERE s.SHIFTID = 'C' LIMIT 1)
        WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
-    # the worked hours entered on the web do not count here, only the gate pass
-    """Work_HR = Shift_HR - GatePass_HR, Night_HR = 0.066667 * (Shift_HR - GatePass_HR)
+    # 7.5 + 0.5 night hours for a full shift (user, 2027-01-02) where the procedure has Shift_HR, now 8; never below 0
+    # for a gate pass of the whole shift. The worked hours entered on the web do not count here, only the gate pass
+    """Work_HR = GREATEST(7.5 - GatePass_HR, 0), Night_HR = 0.066667 * GREATEST(7.5 - GatePass_HR, 0)
        WHERE work_type IN ('DUTY', 'OT') AND dept_code NOT IN ('16', '17') AND WShift = 'C'""",
     """Night_HR = 0.0625 * Work_HR
        WHERE work_type IN ('DUTY', 'OT') AND dept_code IN ('16', '17') AND WShift = 'C'""",
